@@ -26,7 +26,7 @@ If you would rather not sort anything by hand, the plugin groups cards by keywor
 
 | | |
 | --- | --- |
-| **Platforms** | Douyin (likes / collections), Bilibili favorites folders, Xiaohongshu (collected / liked) |
+| **Platforms** | Douyin (likes / collections), Bilibili favorites folders, Xiaohongshu (collected / liked), Twitter / X bookmarks |
 | **Card contents** | Cover, title, author, duration, capture date, original link — one click returns to the source |
 | **On click** | Opens the original video. No media is downloaded, no local storage consumed |
 | **Organization** | Manual placement, keyword frames, or AI-driven semantic layout |
@@ -164,6 +164,7 @@ In Obsidian: Settings → Community plugins → Social Favboard:
    | Platform | Where | URL pattern |
    |---|---|---|
    | Douyin | Avatar → **Likes / Collections** | `/user/...` |
+   | Twitter / X | Sidebar → **Bookmarks** | `x.com/i/bookmarks` |
    | Bilibili | A **favorites folder** | contains `favlist` |
    | Xiaohongshu | Profile → **Collected** or **Liked** | `/user/profile/...` |
 
@@ -191,6 +192,20 @@ Saved 2026-10-31
 - **Saved date**: the day the item was captured (older cards lack this field, so the line is omitted);
 - **#topic**: only appears in keyword auto-classification mode;
 - Xiaohongshu cards carry an extra search link as fallback — when no token is available, only the search link is given.
+
+## Twitter / X bookmarks: onto the board, or straight to a file
+
+Open `https://x.com/i/bookmarks` (bookmark folders at `/i/bookmarks/<id>` work too) and scroll. Every bookmark you scroll past goes two ways:
+
+1. **Onto the Obsidian board** — a card like any other platform. The cover is the tweet's first image, video thumbnail or link-card image; text-only tweets become a text card. The title is the tweet text (truncated at 140 characters).
+2. **Into the extension's local archive, ready to export** — click the extension icon and use the **JSON / CSV / Markdown** buttons under "已存推特书签". This path **does not need Obsidian**.
+
+Each exported record has `id`, `url`, `author`, `handle`, `text` (full text, long posts included), `createdAt`, `savedAt`, `media` and `tags`.
+
+- **Only what you scroll past is captured.** The extension listens to the requests the bookmarks page makes itself and never paginates for you. To export everything, scroll to the bottom.
+- Order follows the bookmarks page, most recently bookmarked first.
+- The archive keeps up to 50,000 items in the extension's own storage. Uninstalling the extension removes it, so export first.
+- If you only export and never run Obsidian, the toolbar icon keeps showing an orange pending count. That queue is for Obsidian and doesn't affect exporting.
 
 ## Classification: manual or keyword
 
@@ -319,7 +334,7 @@ Only the currently open one is scanned; open each folder in turn.
 
 > **想支持更多平台（油管 / Twitter-X / Instagram…）？欢迎提交 PR！**
 
-Only Douyin, Bilibili and Xiaohongshu are supported right now. If you'd like YouTube, Twitter/X or others, don't ask for permission — fork the repo, add it and open a pull request.
+Douyin, Bilibili, Xiaohongshu and Twitter / X bookmarks are supported right now. If you'd like YouTube, Instagram or others, don't ask for permission — fork the repo, add it and open a pull request.
 
 The integration points are concentrated in `browser-extension/content.js`:
 

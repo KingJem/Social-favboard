@@ -89,6 +89,74 @@ async function savePending(arr) {
   await chrome.storage.local.set({ sfbPending: arr.slice(-5000) });
 }
 
+/* ---------- 推特书签存档（弹窗里「导出推特书签」用） ----------
+ * 待发送队列送达 Obsidian 后就清空了，导出需要一份独立、长期保留的副本。
+ * 不依赖 Obsidian：插件没开也照样存、照样能导出。
+ * 顺序 = 抓到的先后，也就是书签页从上往下（新 → 旧）的顺序。 */
+const X_ARCHIVE_MAX = 50000;
+let xArchiveQueue = Promise.resolve();
+
+async function loadXArchive() {
+  const st = await chrome.storage.local.get('sfbXArchive');
+  return Array.isArray(st.sfbXArchive) ? st.sfbXArchive : [];
+}
+
+async function doArchiveX(items) {
+  const arr = await loadXArchive();
+  const index = new Map();
+  for (let i = 0; i < arr.length; i++) index.set(arr[i].id, i);
+
+  let changed = false;
+  for (const it of items) {
+    const rec = {
+      id: String(it.id),
+      url: String(it.url || ''),
+      author: String(it.author || ''),
+      handle: String(it.handle || ''),
+      text: String(it.text || it.title || ''),
+      createdAt: String(it.createdAt || ''),
+      media: Array.isArray(it.media) ? it.media.map(String).slice(0, 8) : [],
+      duration: Number(it.duration) || 0,
+      tags: Array.isArray(it.tags) ? it.tags.map(String).slice(0, 10) : [],
+      savedAt: Number(it.at) || Date.now(),
+    };
+    const at = index.get(rec.id);
+    if (at === undefined) {
+      index.set(rec.id, arr.length);
+      arr.push(rec);
+      changed = true;
+      continue;
+    }
+    /* 已有：只补缺的字段（DOM 兜底先到、接口数据后到时会走到这里），不改顺序和收录时间 */
+    const old = arr[at];
+    for (const k of ['url', 'author', 'handle', 'text', 'createdAt', 'duration']) {
+      if (!old[k] && rec[k]) {
+        old[k] = rec[k];
+        changed = true;
+      }
+    }
+    if (rec.media.length > (old.media || []).length) {
+      old.media = rec.media;
+      changed = true;
+    }
+    if (rec.tags.length > (old.tags || []).length) {
+      old.tags = rec.tags;
+      changed = true;
+    }
+  }
+
+  if (changed) await chrome.storage.local.set({ sfbXArchive: arr.slice(-X_ARCHIVE_MAX) });
+  return arr.length;
+}
+
+/* 和计数一样要串行写，多标签页同时上报才不会互相覆盖 */
+function archiveX(items) {
+  const mine = (items || []).filter((it) => it && it.id && it.platform === 'twitter');
+  if (!mine.length) return Promise.resolve();
+  xArchiveQueue = xArchiveQueue.then(() => doArchiveX(mine)).catch(() => {});
+  return xArchiveQueue;
+}
+
 async function postItems(items) {
   const b = await getBridge(false);
   if (!b) throw new Error('没找到 Obsidian 插件，请确认插件已启用');
@@ -113,6 +181,9 @@ async function postItems(items) {
 }
 
 async function handleItems(incoming) {
+  /* 先存档再转发：Obsidian 没开导致下面抛错时，书签也已经留底了 */
+  await archiveX(incoming);
+
   const existing = await loadPending();
   const map = new Map();
   for (const it of existing) {
@@ -159,7 +230,9 @@ async function handleItems(incoming) {
   }
 
   await refreshBadge();
-  return { ok: !error, sent, total: (await loadPending()).length, error };
+  /* stored：条目已落进扩展本地存储（待发送队列 + 推特存档）。
+     页面那边据此清掉自己的内存队列 —— 即使 Obsidian 没连上（ok 为 false）也不用再重发同一批。 */
+  return { ok: !error, stored: true, sent, total: (await loadPending()).length, error };
 }
 
 /**
@@ -239,7 +312,25 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       const b = await getBridge(false);
       const pending = await loadPending();
       const tally = await readTally();
-      sendResponse({ connected: !!b, port: b ? b.port : null, pending: pending.length, tally: tally });
+      const xCount = (await loadXArchive()).length;
+      sendResponse({ connected: !!b, port: b ? b.port : null, pending: pending.length, tally: tally, xCount: xCount });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'sfb-x-export') {
+    (async function () {
+      await xArchiveQueue;
+      sendResponse({ ok: true, items: await loadXArchive() });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'sfb-x-clear') {
+    (async function () {
+      xArchiveQueue = xArchiveQueue.then(() => chrome.storage.local.remove('sfbXArchive')).catch(() => {});
+      await xArchiveQueue;
+      sendResponse({ ok: true });
     })();
     return true;
   }

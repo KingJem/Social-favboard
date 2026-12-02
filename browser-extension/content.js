@@ -17,18 +17,21 @@
   if (/douyin\.com$/i.test(host)) PLAT = 'douyin';
   else if (/bilibili\.com$/i.test(host)) PLAT = 'bilibili';
   else if (/xiaohongshu\.com$/i.test(host)) PLAT = 'xhs';
+  else if (/(^|\.)(x|twitter)\.com$/i.test(host)) PLAT = 'twitter';
   if (!PLAT) return;
 
   const LINK_PATTERNS = {
     douyin: /\/(?:video|note|slides)\/(\d{15,25})/,
     bilibili: /\/video\/(BV[0-9A-Za-z]{10}|av\d+)/i,
     xhs: /\/(?:explore|discovery\/item)\/([0-9a-f]{16,32})/,
+    twitter: /\/status\/(\d{5,25})/,
   };
 
   const COVER_HOSTS = {
     douyin: /(douyinpic|byteimg|aweme|douyin\.com)/i,
     bilibili: /(hdslb|bilibili)/i,
     xhs: /(xhscdn|xiaohongshu)/i,
+    twitter: /twimg\.com/i,
   };
 
   /* 无意义标题黑名单：图片 alt 常是 "icon" 这类占位文本 */
@@ -51,6 +54,8 @@
     douyin: () => /^\/user\//i.test(location.pathname || ''),
     bilibili: () => /favlist|medialist/i.test(location.pathname || ''),
     xhs: () => /\/user\/profile|collected|favorite|liked/i.test(location.pathname || ''),
+    /* 推特只认书签页（含书签文件夹 /i/bookmarks/<id>）。首页时间线、个人页都不是你的收藏 */
+    twitter: () => /^\/i\/bookmarks(\/|$)/i.test(location.pathname || ''),
   };
 
   const seen = new Set();
@@ -62,7 +67,14 @@
   function makeUrl(id) {
     if (PLAT === 'douyin') return `https://www.douyin.com/video/${id}`;
     if (PLAT === 'bilibili') return id.startsWith('av') ? `https://www.bilibili.com/video/${id}` : `https://www.bilibili.com/video/${id}`;
+    if (PLAT === 'twitter') return tweetUrl(id, '');
     return `https://www.xiaohongshu.com/explore/${id}`;
+  }
+
+  /* 推特原帖链接。拿不到用户名时用 /i/status/<id>，站内会自动跳到正确地址 */
+  function tweetUrl(id, handle) {
+    const h = String(handle || '').replace(/^@/, '');
+    return /^[A-Za-z0-9_]{1,20}$/.test(h) ? `https://x.com/${h}/status/${id}` : `https://x.com/i/status/${id}`;
   }
 
   /* 小红书 2024 底起，笔记页必须带 xsec_token 才能打开，
@@ -181,6 +193,17 @@
         prev.author = item.author;
         better = true;
       }
+      /* 推特：DOM 先到、接口后到时，用接口里更全的字段补齐（导出用） */
+      for (const k of ['text', 'createdAt', 'duration']) {
+        if (!prev[k] && item[k]) {
+          prev[k] = item[k];
+          better = true;
+        }
+      }
+      if (Array.isArray(item.media) && item.media.length > ((prev.media && prev.media.length) || 0)) {
+        prev.media = item.media;
+        better = true;
+      }
       if (better) scheduleFlush();
       return false;
     }
@@ -191,6 +214,186 @@
     if (!item.at) item.at = Date.now();
     pending.set(item.id, item);
     return true;
+  }
+
+  /* =======================================================
+   * 推特（X）书签
+   *
+   * 书签页自己会请求 /i/api/graphql/<hash>/Bookmarks（文件夹是 BookmarkFolderTimeline，
+   * 书签内搜索是 BookmarkSearchTimeline）。hash 和外层字段名改得很勤，
+   * 所以不按固定路径取，而是整棵树里找 tweet_results —— 那是每条书签的固定包装。
+   * 找到就不再往里走，引用的推文（quoted_status_result）因此不会被当成书签。
+   * ======================================================= */
+  const TWITTER_API = /\/graphql\/[^/?]+\/Bookmark/i;
+  const TITLE_MAX = 140;
+
+  function collectTweets(node, out, depth) {
+    if (!node || typeof node !== 'object' || depth > 18) return;
+    if (Array.isArray(node)) {
+      for (const c of node) collectTweets(c, out, depth + 1);
+      return;
+    }
+    if (node.tweet_results && node.tweet_results.result) {
+      out.push(node.tweet_results.result);
+      return;
+    }
+    for (const k in node) {
+      const v = node[k];
+      if (v && typeof v === 'object') collectTweets(v, out, depth + 1);
+    }
+  }
+
+  function unescapeHtml(s) {
+    return String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  }
+
+  function tweetTitle(text, name, handle, id) {
+    let title = String(text || '').replace(/\s+/g, ' ').trim();
+    if (title.length > TITLE_MAX) title = title.slice(0, TITLE_MAX - 1) + '…';
+    if (title.length >= 2) return title;
+    /* 纯图片 / 纯视频推文没有正文，给个能看懂的标题，否则会被当成垃圾条目过滤 */
+    const who = name || (handle ? '@' + handle : '');
+    return who ? `${who} 的推文` : `推文 ${id}`;
+  }
+
+  function tweetAuthor(name, handle) {
+    if (name && handle) return `${name} @${handle}`;
+    return name || (handle ? '@' + handle : '');
+  }
+
+  /* 链接卡片（纯文字推文带的网页预览）的缩略图 */
+  function cardImage(res) {
+    const bv = res && res.card && res.card.legacy && res.card.legacy.binding_values;
+    if (!Array.isArray(bv)) return '';
+    const want = ['thumbnail_image_original', 'summary_photo_image_original', 'player_image_original', 'thumbnail_image_large', 'photo_image_full_size_large'];
+    for (const key of want) {
+      for (const b of bv) {
+        const u = b && b.key === key && b.value && b.value.image_value && b.value.image_value.url;
+        if (u) return String(u);
+      }
+    }
+    return '';
+  }
+
+  function tweetToItem(res) {
+    if (!res || typeof res !== 'object') return null;
+    /* 受限可见的推文多包一层：{ __typename: 'TweetWithVisibilityResults', tweet: {...} } */
+    if (res.tweet && typeof res.tweet === 'object') res = res.tweet;
+    const lg = res.legacy || {};
+    const id = String(res.rest_id || lg.id_str || '');
+    /* 已删除的推文是 TweetTombstone，没有 id，直接跳过 */
+    if (!/^\d{5,25}$/.test(id)) return null;
+
+    /* 用户名字段 2025 年从 legacy 挪到了 core，两处都认 */
+    const u = (res.core && res.core.user_results && res.core.user_results.result) || {};
+    const ul = u.legacy || {};
+    const uc = u.core || {};
+    const handle = String(uc.screen_name || ul.screen_name || '');
+    const name = String(uc.name || ul.name || '');
+
+    /* 长推文的全文在 note_tweet 里，legacy.full_text 只有前 280 字 */
+    const note = res.note_tweet && res.note_tweet.note_tweet_results && res.note_tweet.note_tweet_results.result;
+    const ent = (note && note.entity_set) || lg.entities || {};
+    const mediaList = (lg.extended_entities && lg.extended_entities.media) || (lg.entities && lg.entities.media) || [];
+
+    let text = String((note && note.text) || lg.full_text || '');
+    /* 正文末尾的 t.co 是媒体占位，删掉；其余 t.co 换回真实地址 */
+    for (const m of mediaList) {
+      if (m && m.url) text = text.split(m.url).join('');
+    }
+    for (const x of [].concat(ent.urls || [])) {
+      if (x && x.url && x.expanded_url) text = text.split(x.url).join(x.expanded_url);
+    }
+    text = unescapeHtml(text).trim();
+
+    const media = [];
+    let duration = 0;
+    for (const m of mediaList) {
+      if (!m || !m.media_url_https) continue;
+      media.push(String(m.media_url_https));
+      const ms = m.video_info && m.video_info.duration_millis;
+      if (!duration && ms) duration = Math.round(ms / 1000);
+    }
+
+    let createdAt = '';
+    if (lg.created_at) {
+      const t = new Date(lg.created_at);
+      if (!isNaN(t.getTime())) createdAt = t.toISOString();
+    }
+
+    return {
+      id,
+      platform: 'twitter',
+      title: tweetTitle(text, name, handle, id),
+      author: tweetAuthor(name, handle),
+      cover: media[0] || cardImage(res),
+      url: tweetUrl(id, handle),
+      duration,
+      tags: [].concat(ent.hashtags || []).map((h) => h && h.text).filter(Boolean).slice(0, 10),
+      /* 以下字段 Obsidian 插件用不到，是给弹窗里「导出推特书签」准备的 */
+      text: text.slice(0, 8000),
+      handle,
+      createdAt,
+      media: media.slice(0, 8),
+    };
+  }
+
+  /* DOM 兜底：接口钩子失效（X 改了路径）时，直接读页面上已渲染的推文。
+     X 的 class 全是混淆过的，只能靠 data-testid 认元素。 */
+  function scanTwitterDom() {
+    let added = 0;
+    const arts = document.querySelectorAll('article[data-testid="tweet"]');
+    for (const art of arts) {
+      let id = '';
+      let handle = '';
+      /* 带 <time> 的那个链接才是这条推文自己的；引用推文没有独立的时间链接 */
+      for (const a of art.querySelectorAll('a[href*="/status/"]')) {
+        if (!a.querySelector || !a.querySelector('time')) continue;
+        const m = String(a.href || '').match(/(?:x|twitter)\.com\/([^/?#]+)\/status\/(\d{5,25})/i);
+        if (m) {
+          handle = m[1];
+          id = m[2];
+          break;
+        }
+      }
+      if (!id || seen.has(id)) continue;
+
+      const textEl = art.querySelector('[data-testid="tweetText"]');
+      const text = String((textEl && (textEl.innerText || textEl.textContent)) || '').trim();
+
+      /* User-Name 里是「昵称 \n @handle \n · \n 时间」，第一行是昵称 */
+      const nameEl = art.querySelector('[data-testid="User-Name"]');
+      let name = String((nameEl && (nameEl.innerText || nameEl.textContent)) || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)[0] || '';
+      if (name[0] === '@' || name.length > 60) name = '';
+
+      let cover = '';
+      const img = art.querySelector('[data-testid="tweetPhoto"] img, [data-testid^="card.layout"] img');
+      if (img) cover = img.currentSrc || img.src || '';
+      if (!cover) {
+        const vid = art.querySelector('video[poster]');
+        if (vid) cover = vid.poster || '';
+      }
+
+      if (add({
+        id,
+        platform: 'twitter',
+        title: tweetTitle(text, name, handle, id),
+        author: tweetAuthor(name, handle),
+        cover,
+        url: tweetUrl(id, handle),
+        duration: 0,
+        text: text.slice(0, 8000),
+        handle,
+        createdAt: '',
+        media: cover ? [cover] : [],
+      })) {
+        added++;
+      }
+    }
+    return added;
   }
 
   /* =======================================================
@@ -235,6 +438,13 @@
             duration: Number(it.duration) || 0,
             tags: [].concat(it.tags || it.tag_list || []).map((x) => (typeof x === 'string' ? x : x && x.name)).filter(Boolean).slice(0, 10),
           });
+        }
+      } else if (TWITTER_API.test(url)) {
+        const found = [];
+        collectTweets(d, found, 0);
+        for (const res of found) {
+          const it = tweetToItem(res);
+          if (it) out.push(it);
         }
       } else if (/note\/user_posted|user\/(collected|liked)|note\/feed|liked_list|collect_list|collected|liked/i.test(url)) {
         const dd = d.data || d;
@@ -379,6 +589,8 @@
     const pageOk = PAGE_OK[PLAT];
     if (pageOk && !pageOk()) return 0;
 
+    if (PLAT === 'twitter') return scanTwitterDom();
+
     const anchors = document.querySelectorAll('a[href]');
     let added = 0;
 
@@ -490,8 +702,11 @@
     try {
       chrome.runtime.sendMessage({ type: 'sfb-items', items: items }, function (res) {
         if (chrome.runtime.lastError) return;
-        if (res && res.ok) {
+        /* 后台已经存下（stored）就可以从本页队列里拿掉，哪怕 Obsidian 还没连上。
+           否则没连上时这里永远只重发前 200 条，后面的进不了后台暂存，也进不了推特书签存档。 */
+        if (res && (res.ok || res.stored)) {
           for (const it of items) pending.delete(it.id);
+          if (pending.size) scheduleFlush();
         }
       });
     } catch (e) {
@@ -607,6 +822,8 @@
     pending,
     isJunkTitle,
     scanDom,
+    tweetToItem,
+    tweetUrl,
     PAGE_OK,
     add,
     setPaused: function (p) {

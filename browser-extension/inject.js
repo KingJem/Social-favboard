@@ -8,7 +8,9 @@
   if (window.__sfbInjected) return;
   window.__sfbInjected = true;
 
-  var WATCH = /aweme\/v1\/web\/aweme\/(favorite|collection)|fav\/resource\/list|note\/user_posted|user_posted|user\/collected|user\/liked|note\/feed|liked_list|collect_list/i;
+  /* 末尾一段是推特（X）书签：/i/api/graphql/<hash>/Bookmarks、BookmarkFolderTimeline、BookmarkSearchTimeline。
+     只认以 Bookmark 开头的查询名，首页时间线、搜索等一律不旁听。 */
+  var WATCH = /aweme\/v1\/web\/aweme\/(favorite|collection)|fav\/resource\/list|note\/user_posted|user_posted|user\/collected|user\/liked|note\/feed|liked_list|collect_list|\/graphql\/[^\/?]+\/Bookmark/i;
 
   /* 小红书的接口全在 /api/sns/web 下，但路径改得很勤。
      这里把整段 API 都旁听：响应里只要出现 xsec_token，会被 content.js 的

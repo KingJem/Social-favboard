@@ -47,6 +47,7 @@ async function refresh() {
     $('tally').textContent = res.tally || 0;
     $('flush').disabled = pending === 0;
     $('port').textContent = res.port ? '127.0.0.1:' + res.port : '—';
+    renderXCount(res.xCount || 0);
   });
 
   $('ver').textContent = 'v' + (chrome.runtime.getManifest ? chrome.runtime.getManifest().version : '?');
@@ -66,6 +67,8 @@ async function refresh() {
       el.textContent = '抖音 · 正常';
     } else if (/bilibili\.com/.test(raw)) {
       el.textContent = 'B站 · 正常';
+    } else if (/\/\/(x|twitter)\.com\//.test(raw)) {
+      el.textContent = '推特 · 正常';
     } else {
       el.textContent = raw.slice(0, 40);
     }
@@ -100,10 +103,129 @@ $('clear').addEventListener('click', () => {
   });
 });
 
+/* ---------- 导出推特书签 ----------
+ * 数据来自后台的存档（sfbXArchive），在弹窗里拼成文件直接下载，不经过任何服务器。 */
+function renderXCount(n) {
+  $('xCount').textContent = n;
+  for (const id of ['xJson', 'xCsv', 'xMd', 'xClear']) $(id).disabled = n === 0;
+}
+
+function csvCell(v) {
+  let s = String(v === undefined || v === null ? '' : v);
+  /* 以 = + - @ 开头的单元格会被 Excel 当公式执行，推文正文是别人写的，前面垫个单引号 */
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+const X_FORMATS = {
+  json: {
+    ext: 'json',
+    mime: 'application/json',
+    build: (items) => JSON.stringify(items, null, 2),
+  },
+  csv: {
+    ext: 'csv',
+    mime: 'text/csv',
+    build: (items) => {
+      const head = ['id', 'url', 'author', 'handle', 'text', 'createdAt', 'savedAt', 'media', 'tags'];
+      const rows = items.map((it) =>
+        [
+          it.id,
+          it.url,
+          it.author,
+          it.handle,
+          it.text,
+          it.createdAt,
+          it.savedAt ? new Date(it.savedAt).toISOString() : '',
+          (it.media || []).join(' '),
+          (it.tags || []).join(' '),
+        ]
+          .map(csvCell)
+          .join(',')
+      );
+      /* BOM：没有它 Excel 打开中文是乱码 */
+      return '﻿' + [head.join(',')].concat(rows).join('\r\n');
+    },
+  },
+  md: {
+    ext: 'md',
+    mime: 'text/markdown',
+    build: (items) => {
+      const out = ['# 推特书签', '', `共 ${items.length} 条，导出于 ${new Date().toLocaleString()}`, ''];
+      for (const it of items) {
+        const day = it.createdAt ? ' · ' + it.createdAt.slice(0, 10) : '';
+        out.push(`## ${it.author || '@' + (it.handle || '?')}${day}`, '');
+        if (it.text) out.push(it.text.split('\n').map((l) => '> ' + l).join('\n'), '');
+        for (const m of it.media || []) out.push(`![](${m})`);
+        if ((it.media || []).length) out.push('');
+        if ((it.tags || []).length) out.push(it.tags.map((t) => '#' + t).join(' '), '');
+        out.push(`[打开原帖](${it.url})`, '');
+      }
+      return out.join('\n');
+    },
+  },
+};
+
+function exportX(kind) {
+  const fmt = X_FORMATS[kind];
+  chrome.runtime.sendMessage({ type: 'sfb-x-export' }, (res) => {
+    if (chrome.runtime.lastError || !res || !res.ok) {
+      setMsg('读取已存书签失败', true);
+      return;
+    }
+    const items = res.items || [];
+    if (!items.length) {
+      setMsg('还没有存到推特书签，先去书签页往下滚');
+      return;
+    }
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+    const blobUrl = URL.createObjectURL(new Blob([fmt.build(items)], { type: fmt.mime + ';charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = `twitter-bookmarks-${stamp}.${fmt.ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    setMsg(`已导出 ${items.length} 条推特书签`);
+  });
+}
+
+$('xJson').addEventListener('click', () => exportX('json'));
+$('xCsv').addEventListener('click', () => exportX('csv'));
+$('xMd').addEventListener('click', () => exportX('md'));
+
+/* 清空不可恢复，所以要点两次：第一次只是把按钮变成确认 */
+let xClearArmed = null;
+$('xClear').addEventListener('click', () => {
+  const b = $('xClear');
+  if (!xClearArmed) {
+    b.textContent = '再点一次确认清空（不可恢复）';
+    xClearArmed = setTimeout(() => {
+      xClearArmed = null;
+      b.textContent = '清空已存推特书签';
+    }, 4000);
+    return;
+  }
+  clearTimeout(xClearArmed);
+  xClearArmed = null;
+  b.textContent = '清空已存推特书签';
+  chrome.runtime.sendMessage({ type: 'sfb-x-clear' }, () => {
+    setMsg('已清空已存推特书签');
+    refresh();
+  });
+});
+
 /* 数字要「及时」：抓取一发生就更新，不等下一次轮询 */
 try {
   chrome.storage.onChanged.addListener((ch, area) => {
     if (area !== 'local' || !ch) return;
+    if (ch.sfbXArchive) {
+      const xs = ch.sfbXArchive.newValue;
+      renderXCount(Array.isArray(xs) ? xs.length : 0);
+    }
     if (ch.sfbTally) {
       const t = ch.sfbTally.newValue || {};
       $('tally').textContent = t.n || 0;

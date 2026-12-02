@@ -38,6 +38,9 @@
   }
   .hint { margin: 12px 0 0; color: #888780; font-size: 11.5px; line-height: 1.6; }
   .hint.tight { margin-top: 8px; }
+  .row.section { margin-top: 14px; border-top: 2px solid #f1efe8; }
+  .trio { display: flex; gap: 6px; }
+  .trio button { margin-top: 2px; padding: 8px 4px; }
   .msg { margin-top: 10px; font-size: 12px; color: #185fa5; min-height: 16px; }
   .msg.err { color: #a32d2d; }
 
@@ -84,9 +87,18 @@
 
   <p class="hint tight" id="flushHint">这里只负责把滞留内容再发给 Obsidian 插件，不写卡片。写入白板由插件的「新采集的视频自动写入白板」或面板上的「立即写入」决定。</p>
 
+  <div class="row section"><span>已存推特书签</span><b id="xCount">0</b></div>
+  <div class="trio">
+    <button id="xJson" disabled>JSON</button>
+    <button id="xCsv" disabled>CSV</button>
+    <button id="xMd" disabled>Markdown</button>
+  </div>
+  <button id="xClear" class="ghost" disabled>清空已存推特书签</button>
+  <p class="hint tight">打开 x.com/i/bookmarks 往下滚，滚到的书签会存在这里，点上面的按钮导出成文件。不需要 Obsidian。</p>
+
   <div class="msg" id="msg"></div>
 
-  <p class="hint">打开抖音 / B站 / 小红书的收藏或喜欢页，正常往下滚动，内容会自动收集。</p>
+  <p class="hint">打开抖音 / B站 / 小红书的收藏或喜欢页、推特（X）的书签页，正常往下滚动，内容会自动收集。</p>
 
   <script src="popup.js"></script>
 </body>

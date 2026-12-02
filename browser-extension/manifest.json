@@ -1,15 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Social Favboard",
-  "version": "1.0.11",
-  "description": "在你自己的浏览器里读取抖音 / B站 / 小红书的喜欢与收藏，发送给 Obsidian 插件整理成白板。不额外请求任何平台接口。",
-  "permissions": ["storage"],
+  "version": "1.0.12",
+  "description": "在你自己的浏览器里读取抖音 / B站 / 小红书的喜欢与收藏、推特（X）的书签，发送给 Obsidian 插件整理成白板，推特书签还可直接导出成文件。不额外请求任何平台接口。",
+  "permissions": ["storage", "unlimitedStorage"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "https://www.douyin.com/*",
     "https://www.bilibili.com/*",
     "https://space.bilibili.com/*",
-    "https://www.xiaohongshu.com/*"
+    "https://www.xiaohongshu.com/*",
+    "https://x.com/*",
+    "https://twitter.com/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -27,7 +29,9 @@
         "https://www.douyin.com/*",
         "https://www.bilibili.com/*",
         "https://space.bilibili.com/*",
-        "https://www.xiaohongshu.com/*"
+        "https://www.xiaohongshu.com/*",
+        "https://x.com/*",
+        "https://twitter.com/*"
       ],
       "js": ["inject.js"],
       "world": "MAIN",
@@ -38,7 +42,9 @@
         "https://www.douyin.com/*",
         "https://www.bilibili.com/*",
         "https://space.bilibili.com/*",
-        "https://www.xiaohongshu.com/*"
+        "https://www.xiaohongshu.com/*",
+        "https://x.com/*",
+        "https://twitter.com/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

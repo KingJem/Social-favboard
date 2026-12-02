@@ -1156,6 +1156,397 @@ function loadPluginModule() {
     check('用户笔记原位不动', out.nodes.some((n) => n.id === 'u1' && n.x === 1200 && n.y === 0));
   }
 
+  /* =========================================================
+   * 推特（X）书签
+   * ========================================================= */
+  const mkUserLegacy = (name, handle) => ({ user_results: { result: { legacy: { name, screen_name: handle } } } });
+  /* 2025 年起用户名挪到了 core 里 */
+  const mkUserCore = (name, handle) => ({ user_results: { result: { core: { name, screen_name: handle }, legacy: {} } } });
+  const mkEntry = (result) => ({
+    entryId: 'tweet-' + ((result && (result.rest_id || (result.tweet && result.tweet.rest_id))) || 'x'),
+    content: { entryType: 'TimelineTimelineItem', itemContent: { itemType: 'TimelineTweet', tweet_results: { result } } },
+  });
+  const xTweets = [
+    /* 0 图片推文，带 t.co 短链和话题 */
+    {
+      __typename: 'Tweet',
+      rest_id: '1800000000000000001',
+      core: mkUserLegacy('设计师小王', 'wang_design'),
+      legacy: {
+        full_text: '这套配色 &amp; 排版太好了\n参考 https://t.co/aaa111 #设计 https://t.co/pic111',
+        created_at: 'Wed Oct 28 12:30:00 +0000 2026',
+        entities: {
+          hashtags: [{ text: '设计' }],
+          urls: [{ url: 'https://t.co/aaa111', expanded_url: 'https://example.com/palette' }],
+        },
+        extended_entities: {
+          media: [
+            { type: 'photo', url: 'https://t.co/pic111', media_url_https: 'https://pbs.twimg.com/media/AAA.jpg' },
+            { type: 'photo', url: 'https://t.co/pic111', media_url_https: 'https://pbs.twimg.com/media/BBB.jpg' },
+          ],
+        },
+        /* 引用的推文不是书签，不能被算进去 */
+      },
+      quoted_status_result: { result: { __typename: 'Tweet', rest_id: '1700000000000000999', legacy: { full_text: '被引用的' } } },
+    },
+    /* 1 视频推文，受限可见包装 + 新版用户字段，正文只有媒体占位 */
+    {
+      __typename: 'TweetWithVisibilityResults',
+      tweet: {
+        rest_id: '1800000000000000002',
+        core: mkUserCore('Video Guy', 'videoguy'),
+        legacy: {
+          full_text: 'https://t.co/vid222',
+          entities: {},
+          extended_entities: {
+            media: [
+              {
+                type: 'video',
+                url: 'https://t.co/vid222',
+                media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/v.jpg',
+                video_info: { duration_millis: 83500 },
+              },
+            ],
+          },
+        },
+      },
+    },
+    /* 2 长推文：全文在 note_tweet */
+    {
+      __typename: 'Tweet',
+      rest_id: '1800000000000000003',
+      core: mkUserLegacy('Long Writer', 'longwriter'),
+      legacy: { full_text: '开头被截断…', entities: {} },
+      note_tweet: { note_tweet_results: { result: { text: '长文'.repeat(200), entity_set: { hashtags: [{ text: 'thread' }] } } } },
+    },
+    /* 3 已删除 */
+    { __typename: 'TweetTombstone', tombstone: { text: { text: 'This Post was deleted' } } },
+    /* 4 纯文字 + 链接卡片 */
+    {
+      __typename: 'Tweet',
+      rest_id: '1800000000000000005',
+      core: mkUserLegacy('Link Poster', 'linkposter'),
+      legacy: { full_text: '一篇好文章', entities: {} },
+      card: { legacy: { binding_values: [{ key: 'thumbnail_image_original', value: { image_value: { url: 'https://pbs.twimg.com/card_img/1/c.jpg' } } }] } },
+    },
+  ];
+  const xPayload = {
+    data: {
+      bookmark_timeline_v2: {
+        timeline: {
+          instructions: [
+            {
+              type: 'TimelineAddEntries',
+              entries: xTweets.map(mkEntry).concat([{ entryId: 'cursor-bottom-1', content: { entryType: 'TimelineTimelineCursor', value: 'CUR' } }]),
+            },
+          ],
+        },
+      },
+    },
+  };
+  const X_API = 'https://x.com/i/api/graphql/AbCdEf123_-/Bookmarks?variables=%7B%22count%22%3A20%7D';
+
+  console.log('\n[36] 扩展端解析：推特书签');
+  {
+    const out = CT.parsePayload(X_API, xPayload);
+    check('解析出 4 条（墓碑跳过、引用推文不算）', out.length === 4, out.map((o) => o.id));
+    const a = out[0] || {};
+    check('平台标记为 twitter', a.platform === 'twitter');
+    check('id 取 rest_id', a.id === '1800000000000000001', a.id);
+    check('标题：去掉媒体短链、还原实体、压成一行', a.title === '这套配色 & 排版太好了 参考 https://example.com/palette #设计', a.title);
+    check('导出用正文保留换行', a.text === '这套配色 & 排版太好了\n参考 https://example.com/palette #设计', a.text);
+    check('作者 = 昵称 + @用户名', a.author === '设计师小王 @wang_design', a.author);
+    check('链接带用户名', a.url === 'https://x.com/wang_design/status/1800000000000000001', a.url);
+    check('封面取第一张图', a.cover === 'https://pbs.twimg.com/media/AAA.jpg', a.cover);
+    check('多图都记下', a.media && a.media.length === 2, a.media);
+    check('话题进 tags', a.tags && a.tags[0] === '设计', a.tags);
+    check('发推时间转成 ISO', a.createdAt === '2026-10-28T12:30:00.000Z', a.createdAt);
+
+    const b = out[1] || {};
+    check('受限可见包装能拆开', b.id === '1800000000000000002', b.id);
+    check('新版用户字段（core）认得', b.author === 'Video Guy @videoguy', b.author);
+    check('视频时长换算成秒', b.duration === 84, b.duration);
+    check('视频封面取缩略图', /ext_tw_video_thumb/.test(b.cover || ''), b.cover);
+    check('纯媒体推文有兜底标题', b.title === 'Video Guy 的推文', b.title);
+    check('兜底标题不会被当垃圾过滤', CT.isJunkTitle(b.title) === false && T.isJunkTitle(b.title) === false);
+
+    const c = out[2] || {};
+    check('长推文取 note_tweet 全文', c.text && c.text.length === 400, c.text && c.text.length);
+    check('长推文标题截到 140 字', c.title && c.title.length === 140 && c.title.endsWith('…'), c.title && c.title.length);
+    check('长推文话题取 note_tweet 的', c.tags && c.tags[0] === 'thread', c.tags);
+
+    const d = out[3] || {};
+    check('纯文字推文用链接卡片缩略图当封面', d.cover === 'https://pbs.twimg.com/card_img/1/c.jpg', d.cover);
+
+    const folder = CT.parsePayload('https://x.com/i/api/graphql/XyZ/BookmarkFolderTimeline?variables=x', {
+      data: { bookmark_collection_timeline: { timeline: { instructions: [{ entries: [mkEntry(xTweets[0])] }] } } },
+    });
+    check('书签文件夹接口也能解析', folder.length === 1, folder.length);
+
+    const home = CT.parsePayload('https://x.com/i/api/graphql/XyZ/HomeTimeline?variables=x', xPayload);
+    check('首页时间线不解析', home.length === 0, home.length);
+    const mut = CT.parsePayload('https://x.com/i/api/graphql/XyZ/CreateBookmark', xPayload);
+    check('加书签的写操作不解析', mut.length === 0, mut.length);
+
+    check('没有用户名时退回 /i/status/', CT.tweetUrl('123456', '') === 'https://x.com/i/status/123456');
+    check('用户名不合法时退回 /i/status/', CT.tweetUrl('123456', 'a/b?c') === 'https://x.com/i/status/123456');
+    check('坏数据不崩', CT.parsePayload(X_API, null).length === 0 && CT.parsePayload(X_API, { data: 'x' }).length === 0);
+  }
+
+  console.log('\n[37] 推特：页面白名单 + DOM 兜底');
+  {
+    const xs = {
+      console,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      clearInterval: () => {},
+      MutationObserver: class {
+        observe() {}
+      },
+      location: { hostname: 'x.com', pathname: '/i/bookmarks' },
+      chrome: { runtime: { sendMessage() {}, lastError: null } },
+      document: { body: null, querySelectorAll: () => [], addEventListener: () => {} },
+      JSON, Object, Array, String, Number, Math, Date, RegExp, Map, Set, Promise, Error, isNaN,
+    };
+    xs.window = xs;
+    xs.addEventListener = () => {};
+    vm.createContext(xs);
+    vm.runInContext(contentSrc, xs);
+    const XT = xs.__sfbTest;
+    check('x.com 被识别成平台', !!XT && !!XT.scanDom);
+
+    const notX = { location: { hostname: 'netflix.com' }, console };
+    notX.window = notX;
+    vm.createContext(notX);
+    vm.runInContext(contentSrc, notX);
+    check('netflix.com 这类 x.com 结尾的域名不误判', notX.__sfbTest === undefined);
+
+    check('书签页允许扫描', XT.PAGE_OK.twitter() === true);
+    xs.location.pathname = '/i/bookmarks/1234567890';
+    check('书签文件夹允许扫描', XT.PAGE_OK.twitter() === true);
+    xs.location.pathname = '/home';
+    check('首页不扫描', XT.PAGE_OK.twitter() === false);
+    xs.location.pathname = '/wang_design/status/1800000000000000001';
+    check('推文详情页不扫描', XT.PAGE_OK.twitter() === false);
+
+    const mkArticle = (o) => ({
+      querySelectorAll: (sel) =>
+        /status/.test(sel)
+          ? [
+              /* 「查看数据」这类链接也含 /status/，但里面没有 <time> */
+              { href: `https://x.com/${o.handle}/status/${o.id}/analytics`, querySelector: () => null },
+              { href: `https://x.com/${o.handle}/status/${o.id}`, querySelector: (s) => (s === 'time' ? {} : null) },
+            ]
+          : [],
+      querySelector: (sel) => {
+        if (/tweetText/.test(sel)) return o.text ? { innerText: o.text } : null;
+        if (/User-Name/.test(sel)) return { innerText: `${o.name}\n@${o.handle}\n·\n2h` };
+        if (/tweetPhoto/.test(sel)) return o.img ? { src: o.img } : null;
+        if (/video/.test(sel)) return o.poster ? { poster: o.poster } : null;
+        return null;
+      },
+    });
+    const arts = [
+      mkArticle({ id: '1900000000000000001', handle: 'dom_user', name: 'DOM 用户', text: '页面上\n读到的推文', img: 'https://pbs.twimg.com/media/DOM?format=jpg&name=small' }),
+      mkArticle({ id: '1900000000000000002', handle: 'vid_user', name: 'Vid', text: '', poster: 'https://pbs.twimg.com/amplify_video_thumb/1/img/p.jpg' }),
+    ];
+    xs.document.querySelectorAll = (sel) => (/article/.test(sel) ? arts : []);
+
+    xs.location.pathname = '/home';
+    check('不在书签页：DOM 一条不收', XT.scanDom() === 0);
+
+    xs.location.pathname = '/i/bookmarks';
+    const n = XT.scanDom();
+    check('书签页 DOM 扫到 2 条', n === 2, n);
+    const p1 = XT.pending.get('1900000000000000001') || {};
+    check('DOM：id 取带 <time> 的链接', !!p1.id);
+    check('DOM：标题压成一行', p1.title === '页面上 读到的推文', p1.title);
+    check('DOM：作者', p1.author === 'DOM 用户 @dom_user', p1.author);
+    check('DOM：链接', p1.url === 'https://x.com/dom_user/status/1900000000000000001', p1.url);
+    check('DOM：封面取推文图片', /twimg\.com\/media\/DOM/.test(p1.cover || ''), p1.cover);
+    const p2 = XT.pending.get('1900000000000000002') || {};
+    check('DOM：视频取 poster', /amplify_video_thumb/.test(p2.cover || ''), p2.cover);
+    check('DOM：无正文有兜底标题', p2.title === 'Vid 的推文', p2.title);
+    check('重复扫描不重复计', XT.scanDom() === 0);
+
+    /* DOM 先到、接口后到：用接口的全量字段补齐 */
+    XT.add({ id: '1900000000000000001', platform: 'twitter', title: 't', text: 'x', createdAt: '2026-01-02T03:04:05.000Z', media: ['a', 'b'], duration: 12 });
+    const merged = XT.pending.get('1900000000000000001');
+    check('接口数据补上发推时间', merged.createdAt === '2026-01-02T03:04:05.000Z');
+    check('接口数据补上多图', merged.media.length === 2, merged.media);
+    check('先到的标题不被覆盖', merged.title === '页面上 读到的推文');
+  }
+
+  console.log('\n[38] 推特：主世界钩子只旁听书签接口');
+  {
+    const posted = [];
+    const mkRes = (j) => ({ clone: () => ({ json: async () => j }) });
+    const iw = {
+      console,
+      location: { href: 'https://x.com/i/bookmarks' },
+      history: {},
+      postMessage: (m) => posted.push(m),
+      addEventListener: () => {},
+      fetch: async () => mkRes({ data: { hello: 1 } }),
+      XMLHttpRequest: function () {},
+      JSON, String, Object,
+    };
+    iw.XMLHttpRequest.prototype.open = function () {};
+    iw.XMLHttpRequest.prototype.send = function () {};
+    iw.XMLHttpRequest.prototype.addEventListener = function (ev, fn) {
+      this._onload = fn;
+    };
+    iw.window = iw;
+    vm.createContext(iw);
+    vm.runInContext(fs.readFileSync(path.join(BASE, 'browser-extension', 'inject.js'), 'utf8'), iw);
+
+    await iw.fetch('https://x.com/i/api/graphql/XyZ/HomeTimeline?variables=x');
+    await iw.fetch('https://x.com/i/api/graphql/XyZ/CreateBookmark');
+    await iw.fetch('https://x.com/i/api/1.1/account/settings.json');
+    await new Promise((r) => setImmediate(r));
+    check('首页时间线 / 写操作 / 其他接口不转发', posted.length === 0, posted.length);
+
+    await iw.fetch(X_API);
+    await new Promise((r) => setImmediate(r));
+    check('fetch：书签接口响应被转发', posted.length === 1 && posted[0].__sfbBridge === 1 && /Bookmarks/.test(posted[0].u), posted);
+
+    /* X 实际走的是 XHR */
+    const xhr = new iw.XMLHttpRequest();
+    xhr.open('GET', 'https://x.com/i/api/graphql/XyZ/BookmarkFolderTimeline?variables=x');
+    xhr.send();
+    xhr.responseText = JSON.stringify(xPayload);
+    xhr._onload();
+    check('XHR：书签文件夹响应被转发', posted.length === 2 && !!posted[1].d.data.bookmark_timeline_v2, posted.length);
+
+    const xhr2 = new iw.XMLHttpRequest();
+    xhr2.open('GET', 'https://x.com/i/api/graphql/XyZ/TweetDetail?variables=x');
+    xhr2.send();
+    xhr2.responseText = '{}';
+    xhr2._onload();
+    check('XHR：推文详情不转发', posted.length === 2, posted.length);
+  }
+
+  console.log('\n[39] 推特：后台存档（导出用）');
+  {
+    const store = {};
+    let listener = null;
+    const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+    const chromeMock = {
+      storage: {
+        local: {
+          get: async (q) => {
+            const out = {};
+            if (typeof q === 'string') q = [q];
+            if (Array.isArray(q)) {
+              for (const k of q) if (k in store) out[k] = clone(store[k]);
+            } else {
+              for (const k in q) out[k] = k in store ? clone(store[k]) : q[k];
+            }
+            return out;
+          },
+          set: async (o) => {
+            for (const k in o) store[k] = clone(o[k]);
+          },
+          remove: async (k) => {
+            for (const x of [].concat(k)) delete store[x];
+          },
+        },
+      },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+      runtime: { onMessage: { addListener: (fn) => (listener = fn) }, onInstalled: { addListener: () => {} } },
+    };
+    const bg = {
+      console,
+      chrome: chromeMock,
+      /* Obsidian 没开：所有本机端口都连不上 */
+      fetch: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+      Promise, Date, JSON, Map, Set, Array, Object, String, Number, Error,
+    };
+    vm.createContext(bg);
+    vm.runInContext(fs.readFileSync(path.join(BASE, 'browser-extension', 'background.js'), 'utf8'), bg);
+    const send = (msg) =>
+      new Promise((resolve) => {
+        if (listener(msg, {}, resolve) !== true) resolve(undefined);
+      });
+
+    const items = CT.parsePayload(X_API, xPayload).map((it) => Object.assign({ at: 1790000000000 }, it));
+    const mixed = items.concat([{ id: '7300000000000000001', platform: 'douyin', title: '抖音', url: 'u' }]);
+    const r = await send({ type: 'sfb-items', items: mixed });
+    check('Obsidian 没开：ok 为 false', r && r.ok === false, r);
+    check('但 stored 为 true（页面可以清队列）', r && r.stored === true, r);
+    check('待发送队列里是全部 5 条', r && r.total === 5, r && r.total);
+
+    const ex = await send({ type: 'sfb-x-export' });
+    check('存档里只有推特的 4 条', ex.ok && ex.items.length === 4, ex.items && ex.items.length);
+    check('存档顺序 = 书签顺序', ex.items[0].id === '1800000000000000001' && ex.items[3].id === '1800000000000000005', ex.items.map((i) => i.id));
+    check('存档带全文 / 链接 / 多图', ex.items[0].text.indexOf('example.com/palette') > 0 && ex.items[0].url.indexOf('/wang_design/status/') > 0 && ex.items[0].media.length === 2);
+    check('存档记下收录时间', ex.items[0].savedAt === 1790000000000, ex.items[0].savedAt);
+
+    /* 同一条再来一次（比如 DOM 兜底只有残缺字段）：不重复、不丢已有字段 */
+    await send({ type: 'sfb-items', items: [{ id: '1800000000000000001', platform: 'twitter', title: 't', url: '', media: [] }] });
+    /* 之前缺字段的，后来的补上 */
+    await send({ type: 'sfb-items', items: [{ id: '1900000000000000009', platform: 'twitter', title: 'dom', text: 'dom', url: 'https://x.com/i/status/1900000000000000009' }] });
+    await send({ type: 'sfb-items', items: [{ id: '1900000000000000009', platform: 'twitter', title: 'dom', text: 'full', createdAt: '2026-01-01T00:00:00.000Z', media: ['m1'] }] });
+    const ex2 = await send({ type: 'sfb-x-export' });
+    check('重复条目不重复存', ex2.items.length === 5, ex2.items.length);
+    check('残缺数据不覆盖已有字段', ex2.items[0].media.length === 2 && ex2.items[0].url.indexOf('wang_design') > 0);
+    check('后到的字段能补上', ex2.items[4].createdAt === '2026-01-01T00:00:00.000Z' && ex2.items[4].media.length === 1 && ex2.items[4].text === 'dom', ex2.items[4]);
+
+    const st = await send({ type: 'sfb-status' });
+    check('状态里带存档条数', st && st.xCount === 5 && st.connected === false, st);
+
+    await send({ type: 'sfb-clear' });
+    check('清空待发送不影响存档', (await send({ type: 'sfb-x-export' })).items.length === 5);
+    await send({ type: 'sfb-x-clear' });
+    check('清空存档', (await send({ type: 'sfb-x-export' })).items.length === 0);
+  }
+
+  console.log('\n[40] 推特：Obsidian 插件端');
+  {
+    const card = {
+      platform: 'twitter',
+      id: '1800000000000000001',
+      title: '这套配色 & 排版太好了',
+      author: '设计师小王 @wang_design',
+      url: 'https://x.com/wang_design/status/1800000000000000001',
+      duration: 0,
+    };
+    const text = T.buildCardText(card, { name: '设计', color: '4' });
+    check('卡片平台标签是「推特」', text.indexOf('设计师小王 @wang_design · 推特') >= 0, text);
+    check('卡片入口是「打开原帖」', text.indexOf('[▶ 打开原帖](https://x.com/wang_design/status/1800000000000000001)') >= 0, text);
+    check('推特卡不带小红书搜索链接', text.indexOf('xiaohongshu') < 0);
+    check('推特卡被认作本项目卡片', T.isCardText(text) === true);
+    check('旧域名 twitter.com 的链接也认', T.isCardText('随便写的 [原帖](https://twitter.com/a/status/12345678)') === true);
+
+    const ids = T.extractIdsFromCanvas({
+      nodes: [
+        { type: 'text', text },
+        { type: 'file', file: 'video-covers/twitter-1800000000000000002.jpg' },
+        { type: 'text', text: '[▶ 打开原帖](https://twitter.com/i/status/1800000000000000003)' },
+        { type: 'text', text: '[▶ 打开原视频](https://www.douyin.com/video/7300000000000000001)' },
+      ],
+    });
+    check('从白板认出 3 条推特（正文链接 / 封面文件名 / 旧域名）', ids.twitter.length === 3, ids.twitter);
+    check('其他平台不受影响', ids.douyin.length === 1 && ids.xhs.length === 0, ids);
+
+    /* 老用户的配置里没有 twitter 这一桶，升级后要自动补上，否则去重记录写不进去 */
+    const pOld = new P(mockApp, { id: 'sfb' });
+    pOld._data = { synced: { douyin: ['1'], bilibili: [], xhs: [] } };
+    await pOld.loadSettings();
+    pOld.queue = new Map();
+    check('旧配置自动补上 twitter 去重桶', Array.isArray(pOld.settings.synced.twitter) && pOld.settings.synced.douyin[0] === '1', pOld.settings.synced);
+
+    const res = await pOld.ingest([Object.assign({}, card, { cover: '' })]);
+    check('推特条目进队列', res.accepted === 1 && pOld.queue.has('twitter:1800000000000000001'), res);
+    pOld.markSynced([card]);
+    pOld.queue.clear();
+    await pOld.ingest([card]);
+    check('写过白板的推特不再重复进队列', pOld.queue.size === 0, pOld.queue.size);
+  }
+
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => {

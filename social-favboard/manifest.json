@@ -1,9 +1,9 @@
 {
   "id": "social-favboard",
   "name": "Social Favboard",
-  "version": "1.2.18",
+  "version": "1.2.19",
   "minAppVersion": "1.4.0",
-  "description": "收藏夹画板：把社交媒体的喜欢与收藏（抖音 / B站 / 小红书）整理成白板卡片。浏览器旁路记录，不额外发请求，分类由你自己拖动决定。",
+  "description": "收藏夹画板：把社交媒体的喜欢与收藏（抖音 / B站 / 小红书 / 推特书签）整理成白板卡片。浏览器旁路记录，不额外发请求，分类由你自己拖动决定。",
   "author": "DajiaoFish",
   "isDesktopOnly": true
 }

@@ -109,7 +109,7 @@ function loadPluginModule() {
   };
   vm.createContext(sandbox);
   const expose = `
-  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText };
+  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
   `;
   vm.runInContext(src + expose, sandbox);
   return sandbox.module.exports;
@@ -1425,6 +1425,19 @@ function loadPluginModule() {
     xhr2.responseText = '{}';
     xhr2._onload();
     check('XHR：推文详情不转发', posted.length === 2, posted.length);
+
+    /* 文件夹元数据查询不转发 */
+    await iw.fetch('https://x.com/i/api/graphql/XyZ/BookmarkFoldersSlice?variables=x');
+    await new Promise((r) => setImmediate(r));
+    check('书签文件夹元数据查询 BookmarkFoldersSlice 不转发', posted.length === 2, posted.length);
+
+    /* 首页 /home 上任何接口（包括预取的书签接口）都不转发、不记 gql */
+    iw.location.href = 'https://x.com/home';
+    iw.location.pathname = '/home';
+    await iw.fetch(X_API);
+    await iw.fetch('https://x.com/i/api/graphql/XyZ/BookmarkFoldersSlice?variables=x');
+    await new Promise((r) => setImmediate(r));
+    check('首页 /home 不转发任何接口响应', posted.length === 2, posted.length);
   }
 
   console.log('\n[39] 推特：后台存档（导出用）');
@@ -1498,10 +1511,48 @@ function loadPluginModule() {
     const st = await send({ type: 'sfb-status' });
     check('状态里带存档条数', st && st.xCount === 5 && st.connected === false, st);
 
+    /* ---- 下载原图 ---- */
+    const o1 = bg.xOrigUrl('https://pbs.twimg.com/media/AAA.jpg');
+    check('原图地址：.jpg 结尾的换成 name=orig', o1 && o1.url === 'https://pbs.twimg.com/media/AAA?format=jpg&name=orig', o1);
+    const o2 = bg.xOrigUrl('https://pbs.twimg.com/media/Gx-_9?format=png&name=small');
+    check('原图地址：带参数的保留格式、换掉尺寸', o2 && o2.url === 'https://pbs.twimg.com/media/Gx-_9?format=png&name=orig' && o2.ext === 'png', o2);
+    check('视频缩略图不算原图', bg.xOrigUrl('https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/v.jpg') === null);
+    check('别的域名不下载', bg.xOrigUrl('https://evil.example/media/AAA.jpg') === null);
+
+    const noPerm = await send({ type: 'sfb-x-download' });
+    check('没有下载权限时给出明确报错', noPerm.ok === false && /重新加载/.test(noPerm.error), noPerm);
+
+    const dl = [];
+    bg.setTimeout = (fn) => {
+      fn();
+      return 0;
+    };
+    chromeMock.downloads = {
+      download: async (o) => {
+        dl.push(o);
+        return dl.length;
+      },
+    };
+    const waitDl = async () => {
+      for (let i = 0; i < 200; i++) {
+        await new Promise((r) => setImmediate(r));
+        if (!(await send({ type: 'sfb-status' })).xDl.running) return;
+      }
+    };
+    const d1 = await send({ type: 'sfb-x-download' });
+    await waitDl();
+    check('只下图片推文的 2 张图（视频缩略图、非推特地址跳过）', d1.ok && d1.total === 2 && dl.length === 2, [d1, dl.length]);
+    check('下载的是原图地址', dl[0] && dl[0].url === 'https://pbs.twimg.com/media/AAA?format=jpg&name=orig', dl[0]);
+    check('文件名 = 用户名-推文id-序号', dl[1] && dl[1].filename === 'twitter-bookmarks/wang_design-1800000000000000001-2.jpg', dl[1]);
+    check('不弹另存为对话框', dl[0] && dl[0].saveAs === false);
+    const d2 = await send({ type: 'sfb-x-download' });
+    check('下过的不重复下', d2.ok && d2.total === 0 && dl.length === 2, d2);
+
     await send({ type: 'sfb-clear' });
     check('清空待发送不影响存档', (await send({ type: 'sfb-x-export' })).items.length === 5);
     await send({ type: 'sfb-x-clear' });
     check('清空存档', (await send({ type: 'sfb-x-export' })).items.length === 0);
+    check('清空存档时一并清掉「已下载」记录', store.sfbXDone === undefined, store.sfbXDone);
   }
 
   console.log('\n[40] 推特：Obsidian 插件端');
@@ -1545,6 +1596,735 @@ function loadPluginModule() {
     pOld.queue.clear();
     await pOld.ingest([card]);
     check('写过白板的推特不再重复进队列', pOld.queue.size === 0, pOld.queue.size);
+  }
+
+  console.log('\n[41] 自动滚动');
+  {
+    let onMsg = null;
+    let scrolls = 0;
+    const scroller = {
+      scrollHeight: 2000,
+      scrollTop: 0,
+      clientHeight: 800,
+      scrollBy(o) {
+        scrolls++;
+        this.scrollTop = Math.max(0, Math.min(this.scrollTop + o.top, this.scrollHeight - 800));
+      },
+      scrollTo(o) {
+        scrolls++;
+        this.scrollTop = o.top;
+      },
+    };
+    const as = {
+      console,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      clearInterval: () => {},
+      MutationObserver: class {
+        observe() {}
+      },
+      location: { hostname: 'x.com', pathname: '/home' },
+      innerHeight: 800,
+      chrome: { runtime: { sendMessage() {}, lastError: null, onMessage: { addListener: (fn) => (onMsg = fn) } } },
+      document: { body: null, scrollingElement: scroller, querySelectorAll: () => [], addEventListener: () => {} },
+      JSON, Object, Array, String, Number, Math, Date, RegExp, Map, Set, Promise, Error, isNaN,
+    };
+    as.window = as;
+    as.addEventListener = () => {};
+    vm.createContext(as);
+    vm.runInContext(contentSrc, as);
+    const AT = as.__sfbTest;
+    const ask = (cmd, sec) => {
+      let r;
+      onMsg({ type: 'sfb-auto', cmd, sec }, {}, (x) => (r = x));
+      return r;
+    };
+
+    check('注册了弹窗消息监听', typeof onMsg === 'function');
+    check('默认不滚动', ask('status').running === false && scrolls === 0);
+
+    let st = ask('start', 8);
+    check('不在列表页：拒绝开始', st.running === false && st.reason === 'notpage' && st.pageOk === false, st);
+
+    as.location.pathname = '/i/bookmarks';
+    st = ask('start', 1);
+    check('书签页可以开始', st.running === true && st.pageOk === true, st);
+    check('间隔下限 3 秒，不让刷太快', st.sec === 3, st.sec);
+    check('间隔上限 300 秒', (ask('start', 99999).sec === 300));
+    check('间隔乱填回落到默认 8 秒', ask('start', 'abc').sec === 8);
+
+    /* 推特：直接滚到列表底部，不再一屏一屏地滚 */
+    const BM = 'https://x.com/i/api/graphql/XyZ/Bookmarks?variables=';
+    const urlAt = (cur) => BM + encodeURIComponent(JSON.stringify(cur ? { count: 20, cursor: cur } : { count: 20 }));
+    const withBottom = (cur) => {
+      const d = JSON.parse(JSON.stringify(xPayload));
+      d.data.__cursor = { entries: [{ content: { cursorType: 'Bottom', value: cur } }] };
+      return d;
+    };
+    const ids = (a, b) => Array.from({ length: b - a }, (_, i) => ({ id: String(9000 + a + i) }));
+    const page = (url, d, items) => AT.onXPage(url, d, items);
+
+    AT.autoStep();
+    check('一步直接滚到列表底部', scroller.scrollTop === 2000 && scrolls === 1, scroller.scrollTop);
+    check('计数：已滚 1 次', ask('status').rounds === 1);
+    check('滚完进入等待接口', AT.auto.mode === 'wait');
+
+    AT.autoStep();
+    AT.autoStep();
+    check('接口没返回前不再滚', scrolls === 1 && AT.auto.mode === 'wait');
+
+    page(urlAt(''), withBottom('C1'), ids(0, 20));
+    AT.autoStep();
+    check('接口返回一页后回到滚动（先睡用户设的秒数）', AT.auto.mode === 'scroll' && scrolls === 1);
+    scroller.scrollHeight = 5000;
+    AT.autoStep();
+    check('再滚到新的底部', scroller.scrollTop === 5000 && scrolls === 2, scroller.scrollTop);
+    check('第一次全是新书签', ask('status').fresh === 20);
+
+    /* 等了 15 秒还没新的一页：上下晃一下 */
+    AT.auto.waitSince = Date.now() - 16000;
+    AT.autoStep();
+    check('等 15 秒没新页：往上晃一下再滚回底', AT.auto.nudges === 1 && scrolls === 3 && ask('status').running === true);
+
+    /* 页面滚动、页面高度都不再决定到底；只有接口返回空页才算 */
+    page(urlAt('C1'), withBottom('C2'), ids(20, 40));
+    AT.autoStep();
+    AT.autoStep();
+    page(urlAt('C2'), { data: { bookmark_timeline_v2: { timeline: { instructions: [] } } } }, []);
+    st = ask('status');
+    check('接口返回 0 条推文 → 真到底，原因 = end', st.running === false && st.reason === 'end', st);
+    check('到底后记下存档已完整', st.complete === true && st.fresh === 40, st);
+    const before = scrolls;
+    AT.autoStep();
+    check('停止后不再滚动', scrolls === before);
+
+    ask('start', 5);
+    AT.auto.mode = 'wait';
+    AT.auto.waitSeq = AT.xPage.seq;
+    page(urlAt('C3'), withBottom('C3'), ids(40, 44));
+    check('返回的下一页游标和请求的相同 → 也算到底', ask('status').reason === 'end');
+
+    /* 等了 2 分钟都没新页 → 停下，但不说「到底」 */
+    ask('start', 5);
+    AT.autoStep();
+    AT.auto.waitSince = Date.now() - 121000;
+    AT.autoStep();
+    check('2 分钟等不到下一页 → stalled，不当成到底', ask('status').reason === 'stalled');
+    ask('start', 5);
+    page(urlAt('C9'), { errors: [{ message: 'Rate limit' }] }, []);
+    AT.autoStep();
+    AT.auto.waitSince = Date.now() - 121000;
+    AT.autoStep();
+    check('接口报错 / 限流 → limited，不算到底', ask('status').reason === 'limited');
+
+    /* 增量：从顶部再滚一次，新书签在前，连续 2 页全是旧的 → 接上进度 */
+    ask('start', 5);
+    AT.xPage.fresh = 0;
+    AT.xPage.caught = false;
+    AT.xPage.oldStreak = 0;
+    page(urlAt(''), withBottom('D1'), ids(100, 103).concat(ids(0, 17)));
+    check('混着新书签的一页不算接上', ask('status').running === true && AT.xPage.oldStreak === 0);
+    page(urlAt('D1'), withBottom('D2'), ids(17, 37));
+    check('只 1 页全是旧的还继续', ask('status').running === true);
+    page(urlAt('D2'), withBottom('D3'), ids(37, 44));
+    st = ask('status');
+    check('连续 2 页全是旧的 → 已接上进度，自动停 caught', st.running === false && st.reason === 'caught', st);
+    check('本次新增 = 3', st.fresh === 3, st.fresh);
+
+    /* 关掉增量模式：接上了也继续往下 */
+    onMsg({ type: 'sfb-auto', cmd: 'start', sec: 5, incr: false }, {}, () => {});
+    AT.xPage.caught = false;
+    AT.xPage.oldStreak = 0;
+    page(urlAt('E1'), withBottom('E2'), ids(0, 20));
+    page(urlAt('E2'), withBottom('E3'), ids(20, 40));
+    check('关掉增量模式时接上进度也不停', ask('status').running === true);
+    ask('stop');
+
+    /* 书签页收到不含时间线结构的元数据接口（如 BookmarkFoldersSlice）不当成到底 */
+    const seqBeforeMeta = AT.xPage.seq;
+    AT.xPage.empty = false;
+    page('https://x.com/i/api/graphql/XyZ/BookmarkFoldersSlice?variables=x', { data: { bookmark_folders_slice: { items: [] } } }, []);
+    page(urlAt('M1'), { data: { bookmark_folders_slice: { items: [] } } }, []);
+    check('不含时间线结构的元数据响应不误判为书签滚完', AT.xPage.empty === false && AT.xPage.seq === seqBeforeMeta + 1, AT.xPage);
+
+    /* 切回首页 /home：onXPage 直接忽略，不弹提示不改状态 */
+    as.location.pathname = '/home';
+    const seqBeforeHome = AT.xPage.seq;
+    page(urlAt('H1'), { data: { bookmark_timeline_v2: { timeline: { instructions: [] } } } }, []);
+    check('首页 /home 不触发书签页进度判定与弹窗', AT.xPage.seq === seqBeforeHome && AT.xPage.empty === false, AT.xPage);
+    as.location.pathname = '/i/bookmarks';
+
+    ask('start', 5);
+    AT.setPaused(true);
+    AT.autoStep();
+    check('暂停收集时自动滚动跟着停', ask('status').running === false && ask('status').reason === 'paused');
+    check('暂停状态下不能开始', ask('start', 5).running === false);
+    AT.setPaused(false);
+
+    ask('start', 5);
+    as.location.pathname = '/home';
+    AT.autoStep();
+    check('离开书签页自动停止', ask('status').running === false && ask('status').reason === 'left');
+
+    as.location.pathname = '/i/bookmarks';
+    ask('start', 5);
+    st = ask('stop');
+    check('手动停止', st.running === false && st.reason === 'user', st);
+
+    /* 2026 年 X 把书签并进了「历史」页 */
+    as.location.pathname = '/i/history';
+    check('历史页允许自动滚动', ask('start', 5).running === true);
+    ask('stop');
+    check('历史页不开 DOM 兜底（免得把点赞当书签）', AT.PAGE_OK.twitter() === false && AT.scanDom() === 0);
+    as.location.pathname = '/i/history/bookmarks';
+    check('历史页的书签标签开 DOM 兜底', AT.PAGE_OK.twitter() === true);
+    const hist = AT.parsePayload('https://x.com/i/api/graphql/XyZ/HistoryBookmarksTimeline?variables=x', xPayload);
+    check('带前缀的书签查询名也能解析', hist.length === 4, hist.length);
+    check('删书签的写操作仍不解析', AT.parsePayload('https://x.com/i/api/graphql/XyZ/DeleteBookmark', xPayload).length === 0);
+  }
+
+  console.log('\n[42] 连续采集时写入不被饿死');
+  {
+    const p = new P(mockApp, { id: 'sfb' });
+    await p.loadSettings();
+    p.queue = new Map();
+    p.writeChain = Promise.resolve();
+    p.scheduleWrite();
+    const t1 = p.writeTimer;
+    p.scheduleWrite();
+    check('已排好的写入不会被后来的采集往后推', !!t1 && p.writeTimer === t1);
+    clearTimeout(p.writeTimer);
+  }
+
+  console.log('\n[43] 钩子：内容脚本就绪前的响应不丢');
+  {
+    const posted = [];
+    let onMsg = null;
+    const iw = {
+      console,
+      location: { href: 'https://x.com/i/bookmarks', hostname: 'x.com' },
+      history: {},
+      postMessage: (m) => posted.push(m),
+      addEventListener: (ev, fn) => {
+        if (ev === 'message') onMsg = fn;
+      },
+      fetch: async () => ({ clone: () => ({ json: async () => ({ data: 1 }) }) }),
+      XMLHttpRequest: function () {},
+      JSON, String, Object,
+    };
+    iw.XMLHttpRequest.prototype.open = function () {};
+    iw.XMLHttpRequest.prototype.send = function () {};
+    iw.XMLHttpRequest.prototype.addEventListener = function (ev, fn) {
+      this._onload = fn;
+    };
+    iw.window = iw;
+    vm.createContext(iw);
+    vm.runInContext(fs.readFileSync(path.join(BASE, 'browser-extension', 'inject.js'), 'utf8'), iw);
+
+    await iw.fetch(X_API);
+    await new Promise((r) => setImmediate(r));
+    const before = posted.length;
+    onMsg({ source: vm.runInContext('window', iw), data: { __sfbReady: 1 } });
+    check('就绪后补发缓存的早期响应', before === 2 && posted.length === 4 && !!posted[3].d, [before, posted.length]);
+    onMsg({ source: vm.runInContext('window', iw), data: { __sfbReady: 1 } });
+    check('只补发一次', posted.length === 4, posted.length);
+
+    const xhr = new iw.XMLHttpRequest();
+    xhr.open('GET', X_API);
+    xhr.send();
+    xhr.responseType = 'json';
+    xhr.response = xPayload;
+    xhr._onload();
+    check('XHR responseType=json 的响应也能转发', posted[posted.length - 1].d === xPayload, posted.length);
+  }
+
+  console.log('\n[44] AI 整理');
+  {
+    const mkText = (title, handle, id) => `**${title}**\n\n${handle} @${handle} · 推特\n\n[▶ 打开原帖](https://x.com/${handle}/status/${id})`;
+    const units = [
+      { title: '开源下载器', text: mkText('开源下载器', 'a', '11111') },
+      { title: '早睡的好处', text: mkText('早睡的好处', 'b', '22222') },
+      { title: '说不清的东西', text: mkText('说不清的东西', 'c', '33333') },
+    ];
+    const prompts = [];
+    const fake = async (sys, user) => {
+      prompts.push(user);
+      if (user.indexOf('"categories"') >= 0) return '好的：{"categories":["工具","生活/日常","工具"]}';
+      return '```json\n{"assign":{"0":"工具","1":"生活 日常","2":"不存在的类","9":"工具"}}\n```';
+    };
+    const r = await T.aiClassify({ aiCategories: '', aiGroups: [] }, units, fake);
+    check('AI 定的分类去重、去掉路径字符', r.categories.length === 2 && r.categories[1] === '生活 日常', r.categories);
+    check('按 AI 的结果归类；不认识的类和越界序号落到「其他」', r.assign.join('|') === '工具|生活 日常|其他', r.assign);
+    check('只发标题和作者，不发链接', prompts.every((p) => p.indexOf('x.com') < 0) && prompts[1].indexOf('开源下载器') > 0);
+    check('一次定分类 + 一批归类 = 2 次请求', prompts.length === 2, prompts.length);
+
+    prompts.length = 0;
+    const r2 = await T.aiClassify({ aiCategories: '甲，乙', aiGroups: [], aiAllowNewCategories: false }, units, async (s, u) => (prompts.push(u), '乱码'));
+    check('填了已有分类组就不再让 AI 定分类（单批失败自动重试 1 次）', prompts.length === 2 && prompts.every((x) => x.indexOf('"categories"') < 0) && r2.categories.join() === '甲,乙', prompts.length);
+    check('返回解析不了时计入失败、归「其他」', r2.failed === 3 && r2.assign.every((x) => x === '其他') && r2.failedIndices.length === 3, r2);
+
+    let threw = false;
+    try {
+      await T.aiClassify({ aiCategories: '甲' }, units, async () => {
+        throw new Error('HTTP 401');
+      });
+    } catch (e) {
+      threw = true;
+    }
+    check('接口报错直接抛出，不带着半截结果去动白板', threw);
+
+    /* --- 按 AI 的结果重排白板 + 移封面 --- */
+    const state = { json: '' };
+    const renames = [];
+    const nodes = [
+      { id: 'i1', type: 'file', file: 'video-covers/twitter-11111.jpg', x: 0, y: 0, width: 340, height: 200 },
+      { id: 't1', type: 'text', text: units[0].text, x: 0, y: 210, width: 340, height: 176 },
+      { id: 't2', type: 'text', text: units[1].text, x: 500, y: 0, width: 340, height: 176 },
+      /* AI 分类期间新写进来的卡：plan 里没有它 */
+      { id: 't3', type: 'text', text: units[2].text, x: 1000, y: 0, width: 340, height: 176 },
+      { id: 'u1', type: 'text', text: '我自己写的笔记', x: 1500, y: 0, width: 300, height: 100 },
+      { id: 'mine', type: 'file', file: 'attachments/my.png', x: 1900, y: 0, width: 300, height: 100 },
+      { id: 'old', type: 'group', label: '旧AI框', x: -500, y: -500, width: 100, height: 100 },
+    ];
+    state.json = JSON.stringify({ nodes, edges: [] });
+    const app = {
+      vault: {
+        getAbstractFileByPath: (p) => ({ path: p, extension: 'canvas' }),
+        read: async () => state.json,
+        modify: async (f, s2) => {
+          state.json = s2;
+        },
+        rename: async (f, to) => {
+          renames.push([f.path, to]);
+        },
+        adapter: { exists: async () => false, remove: async () => {}, write: async () => {} },
+        createFolder: async () => {},
+        createBinary: async () => {},
+        getFiles: () => [],
+      },
+      workspace: { getLeavesOfType: () => [], getActiveFile: () => null },
+    };
+    const p = new P(app, { id: 'sfb' });
+    await p.loadSettings();
+    const res = await T.organizeCanvas(app, 'x.canvas', p.settings, {
+      categories: [{ name: '工具', color: '1' }, { name: '其他', color: '5' }],
+      assign: new Map([['t1', '工具'], ['t2', '其他']]),
+      remove: ['旧AI框'],
+      moveCovers: true,
+    });
+    const out = JSON.parse(state.json).nodes;
+    const byId = (id) => out.find((n) => n.id === id);
+    check('两张卡进了两个分组框', res.cards === 2 && res.groups === 2, res);
+    check('封面移进分类文件夹，白板里的路径同步改', res.covers === 1 && byId('i1').file === 'video-covers/工具/twitter-11111.jpg' && renames.length === 1, [res.covers, byId('i1').file]);
+    check('封面和文字一起搬、相对位置不变', byId('t1').y - byId('i1').y === 210 && byId('t1').x === byId('i1').x);
+    check('卡片落在自己的分组框里', (() => {
+      const g = out.find((n) => n.type === 'group' && n.label === '工具');
+      const t = byId('t1');
+      return !!g && t.x >= g.x && t.y + t.height <= g.y + g.height;
+    })());
+    check('plan 里没有的新卡原地不动', byId('t3').x === 1000 && byId('t3').y === 0);
+    check('用户自己的笔记和图片不动', byId('u1').x === 1500 && byId('mine').file === 'attachments/my.png');
+    check('上一次 AI 建的旧框被拆掉', !byId('old'));
+    check('整理后的封面文件名仍能认出 id（去重不受影响）', T.extractIdsFromCanvas({ nodes: out }).twitter.indexOf('11111') >= 0);
+
+    /* --- 图文配对与排版：实测两千多张卡片时出过「只剩图片没有文字」 --- */
+    {
+      const link = (id) => `**推文${id}**\n\n作者 · 推特\n[▶ 打开原帖](https://x.com/a/status/${id})`;
+      const st2 = { json: '' };
+      const ns = [
+        /* 封面比文字卡窄：以前因为宽度对不上而配不上 */
+        { id: 'ia', type: 'file', file: 'video-covers/twitter-70001.jpg', x: 0, y: 0, width: 250, height: 180 },
+        { id: 'ta', type: 'text', text: link('70001'), x: 0, y: 190, width: 340, height: 176 },
+        /* 封面和文字被拖开了很远：按 id 认回来 */
+        { id: 'ib', type: 'file', file: 'video-covers/twitter-70002.jpg', x: 9000, y: -3000, width: 220, height: 120 },
+        { id: 'tb', type: 'text', text: link('70002'), x: 600, y: 0, width: 220, height: 176 },
+        /* 紧挨着 tc 上方的其实是 70002 的另一份封面，不能被 tc 抢走 */
+        { id: 'tc', type: 'text', text: link('70003'), x: 1200, y: 400, width: 220, height: 176 },
+        { id: 'td', type: 'text', text: link('70004'), x: 1800, y: 0, width: 440, height: 176 },
+        { id: 'te', type: 'text', text: link('70005'), x: 2400, y: 0, width: 220, height: 176 },
+        { id: 'emptyOld', type: 'group', label: '以前的空框', x: -3000, y: -3000, width: 500, height: 500 },
+        { id: 'keepG', type: 'group', label: '我的框', x: 20000, y: 20000, width: 600, height: 400 },
+        { id: 'note', type: 'text', text: '框里的笔记', x: 20050, y: 20050, width: 200, height: 100 },
+      ];
+      st2.json = JSON.stringify({ nodes: ns, edges: [] });
+      const us = T.collectUnits(JSON.parse(st2.json).nodes);
+      const uOf = (id) => us.find((u) => u.nodes[u.nodes.length - 1].id === id);
+      check('窄封面也能和下面的文字卡配上', uOf('ta').nodes.length === 2 && uOf('ta').nodes[0].id === 'ia');
+      check('拖开的封面按 id 配回文字卡', uOf('tb').nodes.length === 2 && uOf('tb').nodes[0].id === 'ib');
+
+      const app2 = {
+        vault: Object.assign({}, app.vault, {
+          read: async () => st2.json,
+          modify: async (f, s2) => {
+            st2.json = s2;
+          },
+        }),
+        workspace: app.workspace,
+      };
+      const r2 = await T.organizeCanvas(app2, 'x.canvas', p.settings, {
+        categories: [{ name: '甲', color: '1' }, { name: '乙', color: '2' }],
+        assign: new Map([['ta', '甲'], ['tb', '甲'], ['tc', '甲'], ['td', '乙'], ['te', '乙']]),
+        remove: [],
+        moveCovers: false,
+      });
+      const o2 = JSON.parse(st2.json).nodes;
+      const n2 = (id) => o2.find((n) => n.id === id);
+      const g2 = (label) => o2.find((n) => n.type === 'group' && n.label === label);
+      const inside = (n, g) => n.x >= g.x && n.y >= g.y && n.x + n.width <= g.x + g.width && n.y + n.height <= g.y + g.height;
+      check('五张卡两个分组', r2.cards === 5 && r2.groups === 2, r2);
+      check('拖开的封面重新叠回文字正上方', n2('ib').x === n2('tb').x && n2('tb').y === n2('ib').y + n2('ib').height + 10, [n2('ib'), n2('tb')]);
+      check('所有卡片节点都在自己的分组框里（含比设置宽的卡）',
+        ['ia', 'ta', 'ib', 'tb', 'tc'].every((id) => inside(n2(id), g2('甲'))) && ['td', 'te'].every((id) => inside(n2(id), g2('乙'))));
+      check('同组卡片互不重叠', (() => {
+        const cs = ['ia', 'ta', 'ib', 'tb', 'tc', 'td', 'te'].map(n2);
+        for (let i = 0; i < cs.length; i++)
+          for (let j = i + 1; j < cs.length; j++) {
+            const a = cs[i];
+            const b = cs[j];
+            if (a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y) return false;
+          }
+        return true;
+      })());
+      check('分组并排铺开，不是一列到底', g2('甲').y === g2('乙').y && g2('乙').x >= g2('甲').x + g2('甲').width);
+      check('新分组落在原来内容所在的位置，不往下掉', g2('甲').y < 1000, g2('甲').y);
+      check('搬空的旧框被清掉，用户有内容的框保留', !n2('emptyOld') && !!n2('keepG') && n2('note').x === 20050);
+    }
+
+    /* --- 插件入口（同画板分组框模式） --- */
+    p.settings.aiSplit = false;
+    const noKey = await p.aiOrganize('x.canvas');
+    check('没填 API Key 时给出明确提示、不动白板', noKey.ok === false && /API Key/.test(noKey.message), noKey);
+
+    p.settings.aiApiKey = 'k';
+    p.settings.aiCategories = '工具';
+    p.settings.aiAllowNewCategories = false;
+    p.writeChain = Promise.resolve();
+    p.aiCallOverride = async () => '{"assign":{"0":"工具","1":"工具","2":"工具"}}';
+    const done = await p.aiOrganize('x.canvas');
+    check('整套流程跑通', done.ok === true && /3 张卡片/.test(done.message), done);
+    check('记下这次建的框名，下次先拆再排', p.settings.aiGroups.join() === '工具', p.settings.aiGroups);
+    check('重复整理不叠出重复的框', JSON.parse(state.json).nodes.filter((n) => n.type === 'group').length === 1);
+
+    /* --- 每个分类单独一块白板 --- */
+    {
+      const link = (id, title) => `**${title}**\n\n作者 · 推特\n[▶ 打开原帖](https://x.com/a/status/${id})`;
+      const files = new Map();
+      const renamed = [];
+      const vault = {
+        getAbstractFileByPath: (pp) => (files.has(pp) || /\.(jpg|png)$/.test(pp) ? { path: pp } : null),
+        read: async (f) => files.get(f.path),
+        modify: async (f, s2) => {
+          files.set(f.path, s2);
+        },
+        create: async (pp, s2) => {
+          files.set(pp, s2);
+        },
+        rename: async (f, to) => {
+          renamed.push([f.path, to]);
+        },
+        getFiles: () => Array.from(files.keys()).map((pp) => ({ path: pp, extension: pp.split('.').pop() })),
+        adapter: { exists: async () => false, remove: async () => {}, write: async () => {}, append: async () => {} },
+        createFolder: async () => {},
+        createBinary: async () => {},
+      };
+      const appS = { vault, workspace: { getLeavesOfType: () => [], getActiveFile: () => null } };
+      const pS = new P(appS, { id: 'sfb' });
+      await pS.loadSettings();
+      pS.settings.targetCanvas = 'fav.canvas';
+      pS.settings.aiApiKey = 'k';
+      pS.settings.aiSplit = true;
+      pS.settings.aiGroups = ['工具'];
+      pS.writeChain = Promise.resolve();
+      const main = (ns) => files.set('fav.canvas', JSON.stringify({ nodes: ns, edges: [] }));
+      const nodesOf = (pp) => JSON.parse(files.get(pp)).nodes;
+
+      main([
+        { id: 'g', type: 'group', label: '工具', x: -50, y: -100, width: 700, height: 600 },
+        { id: 'i1', type: 'file', file: 'video-covers/twitter-80001.jpg', x: 0, y: 0, width: 220, height: 120 },
+        { id: 't1', type: 'text', text: link('80001', '开源工具'), x: 0, y: 130, width: 220, height: 176 },
+        { id: 't2', type: 'text', text: link('80002', '炒股心得'), x: 2000, y: 0, width: 220, height: 176 },
+        { id: 't3', type: 'text', text: link('80003', '基金定投'), x: 2400, y: 0, width: 220, height: 176 },
+        { id: 'u1', type: 'text', text: '我自己的笔记', x: 5000, y: 0, width: 200, height: 100 },
+        { id: 'ug', type: 'group', label: '我的空框', x: 6000, y: 0, width: 300, height: 300 },
+      ]);
+      const asks = [];
+      pS.aiCallOverride = async (sys, user) => {
+        asks.push(user);
+        return '{"assign":{"0":"理财","1":"理财"}}';
+      };
+      const r1 = await pS.aiOrganize();
+      check('分类白板：整套流程跑通', r1.ok === true && /3 张卡片/.test(r1.message) && /2 块/.test(r1.message), r1);
+      check('已在分组框里的卡片直接沿用分类，只把剩下的发给 AI', asks.length === 1 && !/开源工具/.test(asks[0]) && /炒股心得/.test(asks[0]), asks);
+      check('已有分类不合适时 AI 可以新建分类', /新建分类：.*理财/.test(r1.message) && files.has('fav-分类/理财.canvas'), r1.message);
+      check('每个分类一块白板，卡片（含封面）都搬进去了',
+        nodesOf('fav-分类/工具.canvas').map((n) => n.id).sort().join() === 'i1,t1' && nodesOf('fav-分类/理财.canvas').map((n) => n.id).sort().join() === 't2,t3');
+      check('封面跟着移进分类文件夹', renamed.length === 1 && nodesOf('fav-分类/工具.canvas').find((n) => n.id === 'i1').file === 'video-covers/工具/twitter-80001.jpg', renamed);
+      const m1 = nodesOf('fav.canvas');
+      check('默认白板上卡片已拿走、搬空的框拆掉、用户自己的东西不动',
+        !m1.some((n) => ['i1', 't1', 't2', 't3', 'g'].indexOf(n.id) >= 0) && !!m1.find((n) => n.id === 'u1') && !!m1.find((n) => n.id === 'ug'), m1.map((n) => n.id));
+      const idx = m1.find((n) => n.id === 'sfb-ai-index');
+      check('默认白板留一张目录卡，链到各分类白板', !!idx && /\[\[fav-分类\/工具\.canvas\|工具\]\]/.test(idx.text) && /理财/.test(idx.text), idx);
+      check('去重记录仍能从分类白板里认出来', T.extractIdsFromCanvas({ nodes: nodesOf('fav-分类/理财.canvas') }).twitter.length === 2);
+
+      /* 第二轮：新收的卡片进默认白板，再整理 → 归进已有的分类白板 / 新建一块 */
+      main(nodesOf('fav.canvas').concat([
+        { id: 't4', type: 'text', text: link('80004', '指数基金'), x: 0, y: 0, width: 220, height: 176 },
+        { id: 't5', type: 'text', text: link('80005', '健身计划'), x: 400, y: 0, width: 220, height: 176 },
+        /* 同一条推文又收了一次：分类白板里已经有了 */
+        { id: 't6', type: 'text', text: link('80002', '炒股心得'), x: 800, y: 0, width: 220, height: 176 },
+      ]));
+      asks.length = 0;
+      pS.aiCallOverride = async (sys, user) => {
+        asks.push(user);
+        return '{"assign":{"0":"理财","1":"健身","2":"理财"}}';
+      };
+      const r2 = await pS.aiOrganize();
+      check('第二轮把已有的分类白板告诉 AI', /已有分类组：.*工具/.test(asks[0]) && /理财/.test(asks[0]) && asks.length === 1, asks[0]);
+      const fin = nodesOf('fav-分类/理财.canvas');
+      check('新卡片接进已有的分类白板，原有卡片位置不变', fin.map((n) => n.id).sort().join() === 't2,t3,t4' && fin.find((n) => n.id === 't4').y > fin.find((n) => n.id === 't2').y, fin);
+      check('重复的推文不在分类白板里放第二份，默认白板上也清掉', /1 张在分类白板里已经有了/.test(r2.message) && !nodesOf('fav.canvas').some((n) => n.id === 't6'), r2.message);
+      check('没有合适的已有分类时新建一块白板', files.has('fav-分类/健身.canvas') && /新建分类：健身/.test(r2.message), r2.message);
+      check('目录卡跟着更新、只有一张', nodesOf('fav.canvas').filter((n) => n.id === 'sfb-ai-index').length === 1 && /健身/.test(nodesOf('fav.canvas').find((n) => n.id === 'sfb-ai-index').text));
+      check('记下全部分类名并同步写回已有分类组',
+        pS.settings.aiGroups.slice().sort().join() === ['健身', '工具', '理财'].sort().join() &&
+        T.parseCategoryList(pS.settings.aiCategories).sort().join() === ['健身', '工具', '理财'].sort().join(),
+        [pS.settings.aiGroups, pS.settings.aiCategories]);
+
+      /* 分类白板写不进去时，卡片必须留在默认白板上 */
+      main(nodesOf('fav.canvas').concat([{ id: 't7', type: 'text', text: link('80007', '跑步'), x: 0, y: 0, width: 220, height: 176 }]));
+      pS.aiCallOverride = async () => '{"assign":{"0":"健身"}}';
+      const realModify = vault.modify;
+      vault.modify = async (f, s2) => {
+        if (/健身/.test(f.path)) throw new Error('disk full');
+        return realModify(f, s2);
+      };
+      const r3 = await pS.aiOrganize();
+      vault.modify = realModify;
+      check('分类白板写失败：卡片留在默认白板、如实报告', r3.ok === false && /健身/.test(r3.message) && nodesOf('fav.canvas').some((n) => n.id === 't7'), r3);
+    }
+
+    /* =========================================================
+     * [45] OpenAI 兼容接口、已有分类组读写、封面移动回滚与标签透传
+     * ========================================================= */
+    console.log('\n[45] OpenAI 兼容接口 + 已有分类组读写 + 封面回滚与标签');
+    {
+      /* 1) OpenAI / Anthropic 端点拼接 */
+      check('OpenAI 地址自动补 /v1/chat/completions',
+        T.resolveAiEndpoint('openai', 'https://api.openai.com') === 'https://api.openai.com/v1/chat/completions');
+      check('OpenAI 带 /v1 时不重复拼 v1',
+        T.resolveAiEndpoint('openai', 'https://api.deepseek.com/v1/') === 'https://api.deepseek.com/v1/chat/completions');
+      check('OpenAI 带 /v4（如智谱）正确拼接',
+        T.resolveAiEndpoint('openai', 'https://open.bigmodel.cn/api/paas/v4') === 'https://open.bigmodel.cn/api/paas/v4/chat/completions');
+      check('OpenAI 完整地址原样保留',
+        T.resolveAiEndpoint('openai', 'https://proxy.example.com/custom/chat/completions') === 'https://proxy.example.com/custom/chat/completions');
+      check('Anthropic 地址补全与去重',
+        T.resolveAiEndpoint('anthropic', 'https://api.anthropic.com') === 'https://api.anthropic.com/v1/messages' &&
+        T.resolveAiEndpoint('anthropic', 'https://relay.example.com/v1') === 'https://relay.example.com/v1/messages');
+
+      /* 2) aiCall 实际请求与解析：OpenAI 兼容（字符串 + 多段数组 + 本地免 Key） */
+      const seenReqs = [];
+      const fakeReq = async (opts) => {
+        seenReqs.push(opts);
+        const body = JSON.parse(opts.body);
+        if (opts.url.endsWith('/chat/completions')) {
+          if (body.model === 'arr-model') {
+            return { status: 200, json: { choices: [{ message: { content: [{ type: 'text', text: '{"ok":true}' }] } }] } };
+          }
+          return { status: 200, json: { choices: [{ message: { content: '{"assign":{"0":"编程"}}' } }] } };
+        }
+        return { status: 200, json: { content: [{ type: 'text', text: '{"assign":{"0":"工具"}}' }] } };
+      };
+
+      const oRes = await T.aiCall(
+        { aiProvider: 'openai', aiApiKey: 'sk-test', aiBaseUrl: 'https://api.openai.com/v1', aiModel: 'gpt-4o-mini' },
+        'sys prompt',
+        'user prompt',
+        512,
+        fakeReq
+      );
+      const req0 = seenReqs[0];
+      const req0Body = JSON.parse(req0.body);
+      check('OpenAI 兼容接口发送 Bearer 头和 system/user messages',
+        req0.url === 'https://api.openai.com/v1/chat/completions' &&
+        req0.headers.Authorization === 'Bearer sk-test' &&
+        req0Body.messages.length === 2 &&
+        req0Body.messages[0].role === 'system' &&
+        oRes === '{"assign":{"0":"编程"}}',
+        [req0, oRes]);
+
+      const oArr = await T.aiCall(
+        { aiProvider: 'openai', aiApiKey: '', aiBaseUrl: 'http://127.0.0.1:11434/v1', aiModel: 'arr-model' },
+        'sys',
+        'usr',
+        64,
+        fakeReq
+      );
+      check('OpenAI 本机模型（127.0.0.1）允许不填 API Key 且支持数组 content',
+        oArr === '{"ok":true}' && !seenReqs[1].headers.Authorization,
+        [seenReqs[1], oArr]);
+
+      const aRes = await T.aiCall(
+        { aiProvider: 'anthropic', aiApiKey: 'sk-ant-x', aiBaseUrl: 'https://api.anthropic.com', aiModel: 'claude-sonnet-4-5' },
+        'sys',
+        'usr',
+        128,
+        fakeReq
+      );
+      check('Anthropic 接口仍走 /v1/messages + x-api-key',
+        seenReqs[2].url === 'https://api.anthropic.com/v1/messages' &&
+        seenReqs[2].headers['x-api-key'] === 'sk-ant-x' &&
+        aRes === '{"assign":{"0":"工具"}}',
+        [seenReqs[2], aRes]);
+
+      /* 3) splitFolderOf 真实 Obsidian normalizePath('') === '/' 防护 */
+      const origNorm = mockObsidian.normalizePath;
+      mockObsidian.normalizePath = (pp) => {
+        const s = String(pp || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        return s || '/';
+      };
+      const PRealNorm = loadPluginModule();
+      mockObsidian.normalizePath = origNorm;
+      const TReal = PRealNorm.__t;
+      check('真实 Obsidian normalizePath("") 返回 "/" 时，留空分类目录仍正确回退',
+        TReal.splitFolderOf({ aiSplitFolder: '' }, 'cards/fav.canvas') === 'cards/fav-分类',
+        TReal.splitFolderOf({ aiSplitFolder: '' }, 'cards/fav.canvas'));
+      check('分类白板目录支持清洗绝对路径',
+        TReal.splitFolderOf({ aiSplitFolder: 'D:\\Vault\\话题白板' }, 'fav.canvas', 'D:\\Vault') === '话题白板',
+        TReal.splitFolderOf({ aiSplitFolder: 'D:\\Vault\\话题白板' }, 'fav.canvas', 'D:\\Vault'));
+
+      /* 4) 读取已有分类组（设置项 + 概念库 + 用户手建分组框），新分类自动添加进去 + 失败封面回滚 */
+      const link = (id, title, tagLine) =>
+        `**${title}**\n\n作者 · 小红书${tagLine ? '\n' + tagLine : ''}\n[▶ 打开原帖](https://www.xiaohongshu.com/explore/${id})`;
+      const vFiles = new Map();
+      const vCovers = new Set(['video-covers/xhs-101.jpg', 'video-covers/xhs-102.jpg', 'video-covers/xhs-103.jpg']);
+      const createdDirs = [];
+      const vault2 = {
+        getAbstractFileByPath: (pp) => {
+          if (vFiles.has(pp) || vCovers.has(pp)) return { path: pp };
+          return null;
+        },
+        read: async (f) => vFiles.get(f.path),
+        modify: async (f, s2) => {
+          vFiles.set(f.path, s2);
+        },
+        create: async (pp, s2) => {
+          vFiles.set(pp, s2);
+        },
+        rename: async (f, to) => {
+          vCovers.delete(f.path);
+          vCovers.add(to);
+        },
+        getFiles: () => Array.from(vFiles.keys()).map((pp) => ({ path: pp, extension: pp.split('.').pop() })),
+        adapter: {
+          exists: async (pp) => vFiles.has(pp) || vCovers.has(pp) || createdDirs.indexOf(pp) >= 0,
+          remove: async () => {},
+          write: async () => {},
+          append: async () => {},
+          basePath: 'D:\\MyVault',
+        },
+        createFolder: async (d) => {
+          createdDirs.push(d);
+        },
+        createBinary: async () => {},
+      };
+      const app2 = { vault: vault2, workspace: { getLeavesOfType: () => [], getActiveFile: () => null } };
+      const p2 = new P(app2, { id: 'sfb' });
+      await p2.loadSettings();
+      check('新配置默认开启独立分类白板且默认接口为 OpenAI 兼容',
+        p2.settings.aiSplit === true && p2.settings.aiProvider === 'openai' && p2.settings.aiAllowNewCategories === true,
+        [p2.settings.aiSplit, p2.settings.aiProvider, p2.settings.aiAllowNewCategories]);
+
+      p2.settings.targetCanvas = 'inbox.canvas';
+      p2.settings.aiSplitFolder = '收藏/按话题';
+      p2.settings.aiCategories = '编程, 设计';
+      p2.settings.aiApiKey = 'sk-oai';
+      p2.conceptText = '# 分类类型-灵感体系\n\n## 体：生活\n- 面：咖啡\n';
+      p2.writeChain = Promise.resolve();
+
+      /* 用户自己手建的分组框（不在 aiGroups 里）+ 框外带 #标签 的散卡 */
+      vFiles.set('inbox.canvas', JSON.stringify({
+        nodes: [
+          { id: 'ug_manual', type: 'group', label: '手建摄影', x: -20, y: -80, width: 500, height: 500 },
+          { id: 'c1', type: 'file', file: 'video-covers/xhs-101.jpg', x: 0, y: 0, width: 300, height: 200 },
+          { id: 't1', type: 'text', text: link('101', '扫街构图技巧'), x: 0, y: 210, width: 300, height: 176 },
+          { id: 'c2', type: 'file', file: 'video-covers/xhs-102.jpg', x: 900, y: 0, width: 300, height: 200 },
+          { id: 't2', type: 'text', text: link('102', '周末手冲记录', '#咖啡 #手冲'), x: 900, y: 210, width: 300, height: 176 },
+          { id: 'c3', type: 'file', file: 'video-covers/xhs-103.jpg', x: 1400, y: 0, width: 300, height: 200 },
+          { id: 't3', type: 'text', text: link('103', '零基础做播客剪辑', '#播客'), x: 1400, y: 210, width: 300, height: 176 },
+        ],
+        edges: [],
+      }));
+
+      const seenPrompts2 = [];
+      p2.aiCallOverride = async (sys, user) => {
+        seenPrompts2.push(user);
+        return '{"assign":{"0":"咖啡","1":"音频播客"}}';
+      };
+      const resA = await p2.aiOrganize();
+      check('读取已有分类组（设置项 + 手建分组框 + 概念库）并透传 #标签 给 AI',
+        resA.ok === true &&
+        /编程/.test(seenPrompts2[0]) &&
+        /设计/.test(seenPrompts2[0]) &&
+        /手建摄影/.test(seenPrompts2[0]) &&
+        /咖啡/.test(seenPrompts2[0]) &&
+        /#播客/.test(seenPrompts2[0]),
+        seenPrompts2[0]);
+      check('手建分组框里的卡片免 AI 直接拆进独立白板并移动封面',
+        vFiles.has('收藏/按话题/手建摄影.canvas') &&
+        vCovers.has('video-covers/手建摄影/xhs-101.jpg') &&
+        !/扫街构图技巧/.test(seenPrompts2[0]));
+      check('嵌套目录逐级创建成功', createdDirs.indexOf('收藏') >= 0 && createdDirs.indexOf('收藏/按话题') >= 0, createdDirs);
+      check('AI 新建的话题自动追加到设置里的「已有分类组」',
+        T.parseCategoryList(p2.settings.aiCategories).indexOf('音频播客') >= 0 &&
+        T.parseCategoryList(p2.settings.aiCategories).indexOf('手建摄影') >= 0 &&
+        vFiles.has('收藏/按话题/音频播客.canvas') &&
+        vCovers.has('video-covers/音频播客/xhs-103.jpg'),
+        p2.settings.aiCategories);
+
+      /* 5) 同封面目标已存在时修复路径不破图 + 写入失败时封面自动回滚 */
+      const dupNode = { id: 'c_dup', type: 'file', file: 'video-covers/xhs-103.jpg' };
+      const mrDup = await T.moveCoverInto(app2, p2.settings, dupNode, '音频播客');
+      check('原封面已移走但目标已存在时，自动修复 node.file 防止破图',
+        mrDup.repaired === true && dupNode.file === 'video-covers/音频播客/xhs-103.jpg',
+        [mrDup, dupNode.file]);
+
+      vCovers.add('video-covers/xhs-104.jpg');
+      vFiles.set('inbox.canvas', JSON.stringify({
+        nodes: [
+          { id: 'c4', type: 'file', file: 'video-covers/xhs-104.jpg', x: 0, y: 0, width: 300, height: 200 },
+          { id: 't4', type: 'text', text: link('104', '失败回滚测试'), x: 0, y: 210, width: 300, height: 176 },
+        ],
+        edges: [],
+      }));
+      p2.aiCallOverride = async () => '{"assign":{"0":"新话题失败"}}';
+      const origCreate = vault2.create;
+      vault2.create = async (pp, s2) => {
+        if (/新话题失败/.test(pp)) throw new Error('permission denied');
+        return origCreate(pp, s2);
+      };
+      const resFail = await p2.aiOrganize();
+      vault2.create = origCreate;
+      check('分类白板写入失败时，已移动的封面自动回滚到原路径，主白板不破图',
+        resFail.ok === false &&
+        vCovers.has('video-covers/xhs-104.jpg') &&
+        !vCovers.has('video-covers/新话题失败/xhs-104.jpg'),
+        Array.from(vCovers));
+
+      /* 6) ingest 保留 tags 字段 */
+      p2.queue = new Map();
+      await p2.ingest([{ id: '999', platform: 'xhs', title: '带标签测试', author: '作者', tags: ['美食', '探店'], url: 'https://www.xiaohongshu.com/explore/999' }]);
+      const queued = p2.queue.get('xhs:999');
+      check('ingest 透传 tags 字段，生成卡片正文包含 #标签',
+        queued && queued.tags.join(',') === '美食,探店' && /#美食 #探店/.test(T.buildCardText(queued)),
+        queued);
+
+      /* 7) 老配置迁移：未设 aiProvider 但含 Anthropic 特征时自动保持 anthropic */
+      const pOld = new P(app2, { id: 'sfb' });
+      pOld.loadData = async () => ({ aiApiKey: 'sk-ant-old', aiBaseUrl: 'https://api.anthropic.com', aiModel: 'claude-3-7-sonnet' });
+      await pOld.loadSettings();
+      check('老配置自动识别为 anthropic 不破坏原有设置', pOld.settings.aiProvider === 'anthropic', pOld.settings.aiProvider);
+    }
   }
 
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);

@@ -55,7 +55,7 @@
     bilibili: () => /favlist|medialist/i.test(location.pathname || ''),
     xhs: () => /\/user\/profile|collected|favorite|liked/i.test(location.pathname || ''),
     /* 推特只认书签页（含书签文件夹 /i/bookmarks/<id>）。首页时间线、个人页都不是你的收藏 */
-    twitter: () => /^\/i\/bookmarks(\/|$)/i.test(location.pathname || ''),
+    twitter: () => /^\/i\/(bookmarks|history\/bookmarks?)(\/|$)/i.test(location.pathname || ''),
   };
 
   const seen = new Set();
@@ -224,7 +224,11 @@
    * 所以不按固定路径取，而是整棵树里找 tweet_results —— 那是每条书签的固定包装。
    * 找到就不再往里走，引用的推文（quoted_status_result）因此不会被当成书签。
    * ======================================================= */
-  const TWITTER_API = /\/graphql\/[^/?]+\/Bookmark/i;
+  /* 查询名里带 Bookmark 就认（2026 年书签并进了「历史」页，查询名可能带前缀）；
+     Create / Delete 这类写操作，以及 BookmarkFoldersSlice 等文件夹元数据查询排除掉 */
+  const TWITTER_API = /\/graphql\/[^/?]+\/(?!Create|Delete|Remove|Add|Edit|Update)[A-Za-z]*Bookmark/i;
+  const TWITTER_META_API = /\/graphql\/[^/?]+\/[A-Za-z]*Bookmark(?:Folders?Slice|Folders?List|Folders?(?:[?#]|$))/i;
+  const isTwitterListApi = (u) => TWITTER_API.test(u) && !TWITTER_META_API.test(u);
   const TITLE_MAX = 140;
 
   function collectTweets(node, out, depth) {
@@ -439,7 +443,7 @@
             tags: [].concat(it.tags || it.tag_list || []).map((x) => (typeof x === 'string' ? x : x && x.name)).filter(Boolean).slice(0, 10),
           });
         }
-      } else if (TWITTER_API.test(url)) {
+      } else if (isTwitterListApi(url)) {
         const found = [];
         collectTweets(d, found, 0);
         for (const res of found) {
@@ -491,17 +495,95 @@
       return;
     }
 
+    /* 推特只在书签/历史页处理接口响应与诊断，首页 /home 等页面完全静默 */
+    if (PLAT === 'twitter' && !autoPageOk()) return;
+
+    if (m.gql) {
+      noteGql(m.gql);
+      return;
+    }
+
     harvestTokens(m.d);
     const items = parsePayload(m.u || '', m.d);
     applyTokens();
-    if (!items.length) return;
     let n = 0;
     for (const it of items) if (add(it)) n++;
+    if (PLAT === 'twitter') reportXDebug(m.u || '', m.d, items.length, n);
+    if (PLAT === 'twitter' && isTwitterListApi(m.u || '')) onXPage(m.u || '', m.d, items);
     if (n) {
       bump(n);
       scheduleFlush();
     }
   });
+
+  /* 告诉 inject.js 可以补发它缓存的早期响应了 */
+  function sayReady() {
+    try {
+      window.postMessage({ __sfbReady: 1 }, '*');
+    } catch (e) {
+      /* 测试环境没有 postMessage */
+    }
+  }
+  if (PLAT === 'twitter') loadKnownX(sayReady);
+  else sayReady();
+
+  /* ---------- 推特诊断 ----------
+     每收到一个书签接口响应，记一笔：查询名、里面有多少条 tweet_results、解析出多少、新增多少、
+     各种 __typename 的数量，外加原始响应（后台只留最近几份）。弹窗里「下载诊断文件」导出。
+     全部只存在本机。 */
+  const gqlSeen = new Set();
+
+  function debugSend(payload) {
+    try {
+      chrome.runtime.sendMessage(Object.assign({ type: 'sfb-x-debug' }, payload), function () {
+        void chrome.runtime.lastError;
+      });
+    } catch (e) {
+      /* 扩展上下文失效，忽略 */
+    }
+  }
+
+  function noteGql(name) {
+    if (PLAT !== 'twitter' || paused) return;
+    const key = String(name).slice(0, 80) + '@' + (location.pathname || '');
+    if (gqlSeen.has(key)) return;
+    gqlSeen.add(key);
+    debugSend({ gql: String(name).slice(0, 80), page: String(location.pathname || '').slice(0, 120) });
+  }
+
+  function reportXDebug(url, d, parsed, added) {
+    if (paused) return;
+    try {
+      const found = [];
+      collectTweets(d, found, 0);
+      const types = {};
+      for (const r of found) {
+        const t = String((r && r.__typename) || '?');
+        types[t] = (types[t] || 0) + 1;
+      }
+      let raw = '';
+      try {
+        raw = JSON.stringify(d);
+      } catch (e) {
+        /* 序列化失败就不带原文 */
+      }
+      debugSend({
+        rec: {
+          at: Date.now(),
+          page: String(location.pathname || '').slice(0, 120),
+          query: (String(url).match(/\/graphql\/[^/?]+\/([A-Za-z0-9_]+)/) || [])[1] || '',
+          found: found.length,
+          parsed: parsed,
+          added: added,
+          types: types,
+          rawLength: raw.length,
+          raw: raw.slice(0, 1500000),
+        },
+      });
+    } catch (e) {
+      /* 诊断失败不影响采集 */
+    }
+  }
 
   /* =======================================================
    * 二、DOM 兜底扫描
@@ -653,8 +735,10 @@
 
   function scheduleFlush() {
     if (paused) return;
-    if (flushTimer) clearTimeout(flushTimer);
-    flushTimer = setTimeout(flush, 2600);
+    /* 节流而不是防抖：已经排了一次发送就不再往后推，
+       否则页面一直有新内容进来时，发送会被一再推迟 */
+    if (flushTimer) return;
+    flushTimer = setTimeout(flush, 1200);
   }
 
   /* 小红书 token 最可靠的来源是页面里卡片的 <a href>。
@@ -696,6 +780,8 @@
   }
 
   function flush() {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = null;
     if (!pending.size) return;
     const items = Array.from(pending.values()).slice(0, 200);
     repairXhsUrls(items);
@@ -761,6 +847,366 @@
     }
   }
 
+  /* =======================================================
+   * 四、自动滚动（可选，默认关）
+   *
+   * 只做一件事：替你按「下一屏」。滚一屏 → 睡一会儿 → 再滚。
+   * 请求仍然是页面自己因为滚动而发的，扩展不调接口、不翻页参数、不点任何按钮。
+   * 只对点了「开始」的这个标签页生效，刷新页面即失效；到底、离开列表页、暂停收集都会自动停。
+   * ======================================================= */
+  const AUTO_SEC_MIN = 3;
+  const AUTO_SEC_MAX = 300;
+  const AUTO_SEC_DEFAULT = 8;
+  /* 推特：不再一屏一屏地滚（一屏只有两三条，要滚很多下才触发下一页），
+     而是直接滚到列表底部触发页面加载下一页，等接口真的返回了这一页，再睡用户设的秒数，然后再滚到底。
+     到没到底只看接口：书签接口返回一页 0 条推文（或返回的下一页游标和请求的相同）才算真到底。 */
+  /* 滚到底后多久没等到新的一页，就上下晃一下再滚到底（有时页面要新的滚动事件才去加载） */
+  const AUTO_NUDGE_MS = 15000;
+  /* 这么久都等不到新的一页 → 停下，原因是「接口没响应」而不是「到底」 */
+  const AUTO_WAIT_MAX_MS = 120000;
+  /* 其他平台没有可靠的接口信号，仍按「页面没变高、也没抓到新条目」持续约这么久来判断 */
+  const AUTO_STALL_SEC = 90;
+  const AUTO_STALL_MIN_ROUNDS = 4;
+  const auto = {
+    on: false, timer: null, sec: AUTO_SEC_DEFAULT, rounds: 0, stall: 0, reason: '',
+    lastH: -1, lastSeen: -1, nudged: false, incr: true,
+    mode: 'scroll', waitSeq: 0, waitSince: 0, nudges: 0,
+  };
+
+  function stallLimit() {
+    return Math.max(AUTO_STALL_MIN_ROUNDS, Math.ceil(AUTO_STALL_SEC / auto.sec));
+  }
+
+  /* ---------- 推特：按接口响应跟踪进度 ----------
+     knownX：以前存过的书签 id（从后台存档读来）。从顶部往下滚时，
+     连续 2 页全是已知的 → 已经接上上次的进度，往下都是旧内容。
+     xComplete：存档是否曾经一路滚到真底。没到过底时，接上了也不能说「后面全是旧的」。 */
+  const knownX = new Set();
+  let xComplete = false;
+  const xPage = { seq: 0, empty: false, limited: false, oldStreak: 0, fresh: 0, caught: false };
+  const X_CAUGHT_PAGES = 2;
+
+  function cursorOfUrl(u) {
+    try {
+      const q = String(u).split('?')[1] || '';
+      for (const kv of q.split('&')) {
+        const [k, v] = kv.split('=');
+        if (k === 'variables') {
+          const vars = JSON.parse(decodeURIComponent(v || ''));
+          return (vars && vars.cursor) || '';
+        }
+      }
+    } catch (e) {
+      /* 取不到就不比 */
+    }
+    return '';
+  }
+
+  function bottomCursorOf(d) {
+    let out = '';
+    (function walk(n, dep) {
+      if (out || !n || typeof n !== 'object' || dep > 14) return;
+      if (n.cursorType === 'Bottom' && typeof n.value === 'string') {
+        out = n.value;
+        return;
+      }
+      for (const k in n) if (n[k] && typeof n[k] === 'object') walk(n[k], dep + 1);
+    })(d, 0);
+    return out;
+  }
+
+  /* 页面右下角的提示条，点一下或 15 秒后消失 */
+  function banner(text) {
+    try {
+      if (!document.body || !document.createElement) return;
+      let el = document.getElementById('sfb-banner');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'sfb-banner';
+        el.style.cssText =
+          'position:fixed;right:20px;bottom:20px;z-index:2147483647;max-width:340px;padding:12px 14px;' +
+          'background:#1d9e75;color:#fff;font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;' +
+          'border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.25);cursor:pointer;';
+        el.addEventListener('click', () => el.remove());
+        document.body.appendChild(el);
+      }
+      el.textContent = 'Social Favboard：' + text;
+      clearTimeout(el.__t);
+      el.__t = setTimeout(() => el.remove(), 15000);
+    } catch (e) {
+      /* 提示失败不影响采集 */
+    }
+  }
+
+  function hasTimelineShape(d) {
+    let ok = false;
+    (function walk(n, dep) {
+      if (ok || !n || typeof n !== 'object' || dep > 8) return;
+      if (Array.isArray(n.instructions) || Array.isArray(n.entries) || (n.timeline && typeof n.timeline === 'object')) {
+        ok = true;
+        return;
+      }
+      for (const k in n) {
+        if (n[k] && typeof n[k] === 'object') walk(n[k], dep + 1);
+      }
+    })(d, 0);
+    return ok;
+  }
+
+  function onXPage(url, d, items) {
+    if (paused || !autoPageOk()) return;
+    if (TWITTER_META_API.test(url || '')) return;
+    xPage.seq++;
+    const found = [];
+    collectTweets(d, found, 0);
+    /* 报错 / 限流：没有 data，或者带 errors 又一条推文都没有 */
+    if (!d || !d.data || (d.errors && !found.length)) {
+      xPage.limited = true;
+      return;
+    }
+    xPage.limited = false;
+
+    /* 不含时间线结构的非列表元数据响应（例如文件夹列表）不当成「空页/滚完」，避免误弹窗和污染 xComplete */
+    if (found.length === 0 && !hasTimelineShape(d)) return;
+
+    const reqCur = cursorOfUrl(url);
+    const botCur = bottomCursorOf(d);
+    xPage.empty = found.length === 0 || (!!reqCur && reqCur === botCur);
+
+    let known = 0;
+    for (const it of items) if (knownX.has(it.id)) known++;
+    xPage.fresh += items.length - known;
+    for (const it of items) knownX.add(it.id);
+    if (items.length) xPage.oldStreak = known === items.length ? xPage.oldStreak + 1 : 0;
+
+    if (xPage.empty) {
+      xComplete = true;
+      try {
+        chrome.runtime.sendMessage({ type: 'sfb-x-complete' }, () => void chrome.runtime.lastError);
+      } catch (e) {
+        /* ignore */
+      }
+      banner(`书签已经全部滚完（接口返回了最后一页）。这次新增 ${xPage.fresh} 条。`);
+      if (auto.on) stopAuto('end');
+      return;
+    }
+
+    if (!xPage.caught && xPage.oldStreak >= X_CAUGHT_PAGES) {
+      xPage.caught = true;
+      if (xComplete) {
+        banner(`已接上上次的进度：这次新增 ${xPage.fresh} 条，再往下都是已经收过的书签。`);
+        if (auto.on && auto.incr) stopAuto('caught');
+      } else {
+        banner(
+          `已接上上次存过的内容（这次新增 ${xPage.fresh} 条）。之前没有滚到过底，继续往下可以补齐更早的书签。`
+        );
+      }
+    }
+  }
+
+  /* 已知 id 读完之前先别让 inject.js 补发早期响应，否则第一页会被当成「全是新的」 */
+  function loadKnownX(done) {
+    let fired = false;
+    const fire = () => {
+      if (!fired) {
+        fired = true;
+        done();
+      }
+    };
+    setTimeout(fire, 1500);
+    try {
+      chrome.runtime.sendMessage({ type: 'sfb-x-known' }, (res) => {
+        void chrome.runtime.lastError;
+        if (res && Array.isArray(res.ids)) for (const id of res.ids) knownX.add(String(id));
+        xComplete = !!(res && res.complete);
+        fire();
+      });
+    } catch (e) {
+      fire();
+    }
+  }
+
+  function clampSec(v) {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return AUTO_SEC_DEFAULT;
+    return Math.max(AUTO_SEC_MIN, Math.min(AUTO_SEC_MAX, n));
+  }
+
+  /* 大多数页面滚的是整个文档；个别站点（如抖音）滚的是内部容器，找最高的那个可滚动元素 */
+  function pickScroller() {
+    const root = document.scrollingElement || document.documentElement || null;
+    const vh = window.innerHeight || 0;
+    if (root && root.scrollHeight > vh + 80) return root;
+    let best = null;
+    try {
+      for (const el of document.querySelectorAll('main, section, div')) {
+        if (el.clientHeight < 300 || el.scrollHeight <= el.clientHeight + 80) continue;
+        const oy = getComputedStyle(el).overflowY;
+        if (oy !== 'auto' && oy !== 'scroll') continue;
+        if (!best || el.clientHeight > best.clientHeight) best = el;
+      }
+    } catch (e) {
+      /* 取不到样式就用整个文档 */
+    }
+    return best || root;
+  }
+
+  /* 哪些页面允许自动滚动。默认和 DOM 扫描的白名单一致；
+     推特放宽到整个「历史」页（/i/history）：X 在 2026 年把书签并进了那里，标签页的具体地址不确定。
+     放宽只影响「能不能滚」——那里的 DOM 兜底扫描仍然关着，只收书签接口的响应，
+     所以切到「喜欢」标签时滚了也不会把点赞当成书签收进来。 */
+  const AUTO_PAGE_OK = {
+    twitter: () => /^\/i\/(bookmarks|history)(\/|$)/i.test(location.pathname || ''),
+  };
+
+  function autoPageOk() {
+    const f = AUTO_PAGE_OK[PLAT] || PAGE_OK[PLAT];
+    return !f || !!f();
+  }
+
+  function autoState() {
+    const pageOk = autoPageOk;
+    return {
+      ok: true,
+      running: auto.on,
+      rounds: auto.rounds,
+      count: seen.size,
+      reason: auto.reason,
+      sec: auto.sec,
+      fresh: xPage.fresh,
+      complete: xComplete,
+      pageOk: !pageOk || !!pageOk(),
+    };
+  }
+
+  function stopAuto(reason) {
+    if (auto.timer) clearTimeout(auto.timer);
+    auto.timer = null;
+    if (auto.on) auto.reason = reason || '';
+    auto.on = false;
+  }
+
+  function startAuto(sec, incr) {
+    stopAuto('');
+    auto.sec = clampSec(sec);
+    auto.incr = incr !== false;
+    auto.rounds = 0;
+    auto.stall = 0;
+    auto.lastH = -1;
+    auto.lastSeen = -1;
+    auto.nudged = false;
+    auto.mode = 'scroll';
+    auto.nudges = 0;
+    if (paused) {
+      auto.reason = 'paused';
+      return;
+    }
+    if (!autoPageOk()) {
+      auto.reason = 'notpage';
+      return;
+    }
+    auto.reason = '';
+    auto.on = true;
+    auto.timer = setTimeout(autoStep, 400);
+  }
+
+  function viewOf(el) {
+    const isRoot = el === (document.scrollingElement || document.documentElement);
+    return (isRoot ? window.innerHeight : el.clientHeight) || el.clientHeight || 600;
+  }
+
+  function scrollEnd(el) {
+    try {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+    } catch (e) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+
+  function scrollUp(el, dist) {
+    try {
+      el.scrollBy({ top: -dist, behavior: 'auto' });
+    } catch (e) {
+      el.scrollTop -= dist;
+    }
+  }
+
+  function jitter(ms) {
+    /* 间隔上下浮动 20%，不做成固定节拍 */
+    return Math.round(ms * (0.8 + Math.random() * 0.4));
+  }
+
+  function autoStep() {
+    auto.timer = null;
+    if (!auto.on) return;
+    if (paused) return stopAuto('paused');
+    if (!autoPageOk()) return stopAuto('left');
+    const el = pickScroller();
+    if (!el) return stopAuto('end');
+    return PLAT === 'twitter' ? autoStepX(el) : autoStepGeneric(el);
+  }
+
+  /* 推特：滚到底 → 等接口返回下一页 → 睡用户设的秒数 → 再滚到底 */
+  function autoStepX(el) {
+    if (auto.mode === 'scroll') {
+      scrollEnd(el);
+      auto.rounds++;
+      auto.mode = 'wait';
+      auto.waitSeq = xPage.seq;
+      auto.waitSince = Date.now();
+      auto.nudges = 0;
+      auto.timer = setTimeout(autoStep, 1000);
+      return;
+    }
+    if (xPage.seq > auto.waitSeq) {
+      /* 新的一页到了（到底 / 接上进度时 onXPage 已经把它停了） */
+      auto.mode = 'scroll';
+      auto.timer = setTimeout(autoStep, jitter(auto.sec * 1000));
+      return;
+    }
+    const waited = Date.now() - auto.waitSince;
+    if (waited >= AUTO_WAIT_MAX_MS) return stopAuto(xPage.limited ? 'limited' : 'stalled');
+    if (waited >= AUTO_NUDGE_MS * (auto.nudges + 1)) {
+      auto.nudges++;
+      scrollUp(el, Math.round(viewOf(el) * 1.5));
+      setTimeout(() => {
+        if (auto.on) scrollEnd(el);
+      }, 600);
+    }
+    auto.timer = setTimeout(autoStep, 1000);
+  }
+
+  /* 其他平台：同样直接滚到底，没有接口信号，按页面停滞判断到底 */
+  function autoStepGeneric(el) {
+    const view = viewOf(el);
+    const h = el.scrollHeight;
+    const atBottom = el.scrollTop + view >= h - 4;
+    const progressed = h !== auto.lastH || seen.size !== auto.lastSeen;
+    if (progressed) auto.stall = 0;
+    else if (atBottom || auto.nudged) auto.stall++;
+    auto.lastH = h;
+    auto.lastSeen = seen.size;
+    if (auto.stall >= stallLimit()) return stopAuto('end');
+
+    auto.nudged = atBottom && auto.stall > 0 && auto.stall % 3 === 0;
+    if (auto.nudged) scrollUp(el, Math.round(view * 0.6));
+    else scrollEnd(el);
+    auto.rounds++;
+    auto.timer = setTimeout(autoStep, jitter(auto.sec * 1000));
+  }
+
+  /* 弹窗发来的开始 / 停止 / 查询 */
+  try {
+    chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+      if (!msg || msg.type !== 'sfb-auto') return;
+      if (msg.cmd === 'start') startAuto(msg.sec, msg.incr);
+      else if (msg.cmd === 'stop') stopAuto('user');
+      sendResponse(autoState());
+    });
+  } catch (e) {
+    /* 没有 chrome API（测试环境）或扩展上下文失效 */
+  }
+
   /* 暂停 / 恢复。互斥且幂等，重复调用不会产生副作用。 */
   function applyPause(p) {
     p = !!p;
@@ -769,6 +1215,7 @@
     if (paused) {
       flush(); // 已抓到手的先送出去，不丢数据
       halt();
+      stopAuto('paused');
     } else {
       boot();
     }
@@ -824,6 +1271,14 @@
     scanDom,
     tweetToItem,
     tweetUrl,
+    startAuto,
+    stopAuto,
+    autoStep,
+    autoState,
+    auto,
+    xPage,
+    knownX,
+    onXPage,
     PAGE_OK,
     add,
     setPaused: function (p) {

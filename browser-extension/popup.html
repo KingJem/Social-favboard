@@ -41,6 +41,11 @@
   .row.section { margin-top: 14px; border-top: 2px solid #f1efe8; }
   .trio { display: flex; gap: 6px; }
   .trio button { margin-top: 2px; padding: 8px 4px; }
+  .autoRow { display: flex; align-items: center; gap: 6px; padding: 4px 0 2px; color: #888780; font-size: 12px; }
+  .autoRow input {
+    width: 58px; padding: 4px 6px; border: 1px solid #e0ded6; border-radius: 6px;
+    font: inherit; color: #2c2c2a;
+  }
   .msg { margin-top: 10px; font-size: 12px; color: #185fa5; min-height: 16px; }
   .msg.err { color: #a32d2d; }
 
@@ -87,13 +92,25 @@
 
   <p class="hint tight" id="flushHint">这里只负责把滞留内容再发给 Obsidian 插件，不写卡片。写入白板由插件的「新采集的视频自动写入白板」或面板上的「立即写入」决定。</p>
 
+  <div class="row section"><span>自动滚动（当前标签页）</span><b id="autoState">—</b></div>
+  <div class="autoRow">
+    <span>每加载一页后等待</span>
+    <input id="autoSec" type="number" min="3" max="300" step="1" value="8">
+    <span>秒</span>
+  </div>
+  <label class="autoRow"><input id="autoIncr" type="checkbox" checked> <span>碰到上次已收过的书签就停（增量模式，仅推特）</span></label>
+  <button id="autoBtn" disabled>开始自动滚动</button>
+  <p class="hint tight" id="autoHint">直接滚到列表底部触发下一页，等接口返回后再等设定的秒数。是否到底看接口返回，到底自动停。关掉弹窗也会继续，刷新页面即停止。</p>
+
   <div class="row section"><span>已存推特书签</span><b id="xCount">0</b></div>
   <div class="trio">
     <button id="xJson" disabled>JSON</button>
     <button id="xCsv" disabled>CSV</button>
     <button id="xMd" disabled>Markdown</button>
   </div>
+  <button id="xImg" disabled>下载全部原图</button>
   <button id="xClear" class="ghost" disabled>清空已存推特书签</button>
+  <button id="xDebug" class="ghost">下载诊断文件（排查漏抓）</button>
   <p class="hint tight">打开 x.com/i/bookmarks 往下滚，滚到的书签会存在这里，点上面的按钮导出成文件。不需要 Obsidian。</p>
 
   <div class="msg" id="msg"></div>

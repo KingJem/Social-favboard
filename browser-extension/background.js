@@ -157,6 +157,92 @@ function archiveX(items) {
   return xArchiveQueue;
 }
 
+/* ---------- 推特书签原图下载 ----------
+ * 存档里记的是页面给的图片地址（中等尺寸）。推特图片换成 name=orig 就是上传时的原图。
+ * 用浏览器自己的下载功能存到「下载/twitter-bookmarks/」，文件名 <用户名>-<推文id>-<第几张>.<扩展名>。
+ * 只处理 pbs.twimg.com/media/ 下的图片；视频和 GIF 的缩略图不是原始内容，跳过。
+ * 下过的记在 sfbXDone 里，再点只下新增的。 */
+function xOrigUrl(u) {
+  const m = String(u || '').match(/^https:\/\/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)(?:\.([A-Za-z0-9]+))?(?:\?([^#]*))?/);
+  if (!m) return null;
+  let ext = (m[2] || '').toLowerCase();
+  if (!ext && m[3]) {
+    const f = m[3].match(/(?:^|&)format=([A-Za-z0-9]+)/);
+    if (f) ext = f[1].toLowerCase();
+  }
+  if (!/^(jpg|jpeg|png|webp|gif)$/.test(ext)) ext = 'jpg';
+  return { key: m[1], ext: ext, url: `https://pbs.twimg.com/media/${m[1]}?format=${ext}&name=orig` };
+}
+
+let xDl = { running: false, stop: false, done: 0, total: 0, failed: 0 };
+
+function xDlState() {
+  return { running: xDl.running, done: xDl.done, total: xDl.total, failed: xDl.failed };
+}
+
+async function planXDownload() {
+  const items = await loadXArchive();
+  const st = await chrome.storage.local.get({ sfbXDone: [] });
+  const doneSet = new Set(Array.isArray(st.sfbXDone) ? st.sfbXDone : []);
+  const jobs = [];
+  const queued = new Set();
+  for (const it of items) {
+    const who = String(it.handle || '').replace(/[^A-Za-z0-9_]/g, '') || 'unknown';
+    const id = String(it.id || '').replace(/\D/g, '');
+    let n = 0;
+    for (const mu of it.media || []) {
+      n++;
+      const o = xOrigUrl(mu);
+      if (!o || doneSet.has(o.key) || queued.has(o.key)) continue;
+      queued.add(o.key);
+      jobs.push({ key: o.key, url: o.url, filename: `twitter-bookmarks/${who}-${id}-${n}.${o.ext}` });
+    }
+  }
+  return { jobs, doneSet };
+}
+
+async function runXDownload(jobs, doneSet) {
+  xDl = { running: true, stop: false, done: 0, total: jobs.length, failed: 0 };
+  const save = () => chrome.storage.local.set({ sfbXDone: Array.from(doneSet).slice(-200000) });
+  try {
+    for (const j of jobs) {
+      if (xDl.stop) break;
+      try {
+        await chrome.downloads.download({ url: j.url, filename: j.filename, conflictAction: 'overwrite', saveAs: false });
+        doneSet.add(j.key);
+        xDl.done++;
+      } catch (e) {
+        xDl.failed++;
+      }
+      /* 后台随时可能被浏览器回收，隔一段存一次进度，回收了下次也只补没下的 */
+      if ((xDl.done + xDl.failed) % 20 === 0) await save();
+      /* 一张一张来，别一口气把几千个下载塞给浏览器 */
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  } finally {
+    await save();
+    xDl.running = false;
+  }
+}
+
+/* ---------- 推特诊断记录 ----------
+ * 最近 80 个书签响应的统计，其中最近 4 个带原始响应；外加页面发过的 graphql 查询名。 */
+let xDebugQueue = Promise.resolve();
+
+async function doXDebug(msg) {
+  const st = await chrome.storage.local.get({ sfbXDebug: null });
+  const d = st.sfbXDebug && typeof st.sfbXDebug === 'object' ? st.sfbXDebug : {};
+  if (!Array.isArray(d.recs)) d.recs = [];
+  if (!d.gql || typeof d.gql !== 'object') d.gql = {};
+  if (msg.gql) d.gql[String(msg.gql).slice(0, 80)] = String(msg.page || '').slice(0, 120);
+  if (msg.rec && typeof msg.rec === 'object') {
+    d.recs.push(msg.rec);
+    d.recs = d.recs.slice(-80);
+    for (let i = 0; i < d.recs.length - 4; i++) delete d.recs[i].raw;
+  }
+  await chrome.storage.local.set({ sfbXDebug: d });
+}
+
 async function postItems(items) {
   const b = await getBridge(false);
   if (!b) throw new Error('没找到 Obsidian 插件，请确认插件已启用');
@@ -313,7 +399,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       const pending = await loadPending();
       const tally = await readTally();
       const xCount = (await loadXArchive()).length;
-      sendResponse({ connected: !!b, port: b ? b.port : null, pending: pending.length, tally: tally, xCount: xCount });
+      sendResponse({ connected: !!b, port: b ? b.port : null, pending: pending.length, tally: tally, xCount: xCount, xDl: xDlState() });
     })();
     return true;
   }
@@ -326,13 +412,82 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     return true;
   }
 
+  /* 书签页打开时要：存档里已有哪些 id、存档是否曾经滚到过真底（接口返回了最后一页） */
+  if (msg.type === 'sfb-x-known') {
+    (async function () {
+      try {
+        await xArchiveQueue;
+        const st = await chrome.storage.local.get('sfbXComplete');
+        const ids = (await loadXArchive()).map((r) => r.id);
+        sendResponse({ ids: ids, complete: !!st.sfbXComplete && ids.length > 0 });
+      } catch (e) {
+        sendResponse({ ids: [], complete: false });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'sfb-x-complete') {
+    chrome.storage.local.set({ sfbXComplete: true }).then(
+      () => sendResponse({ ok: true }),
+      () => sendResponse({ ok: false })
+    );
+    return true;
+  }
+
   if (msg.type === 'sfb-x-clear') {
     (async function () {
-      xArchiveQueue = xArchiveQueue.then(() => chrome.storage.local.remove('sfbXArchive')).catch(() => {});
+      xDl.stop = true;
+      xArchiveQueue = xArchiveQueue
+        .then(() => chrome.storage.local.remove(['sfbXArchive', 'sfbXDone', 'sfbXComplete']))
+        .catch(() => {});
       await xArchiveQueue;
       sendResponse({ ok: true });
     })();
     return true;
+  }
+
+  if (msg.type === 'sfb-x-download') {
+    (async function () {
+      try {
+        if (xDl.running) {
+          sendResponse({ ok: true, already: true, total: xDl.total });
+          return;
+        }
+        if (!chrome.downloads || !chrome.downloads.download) {
+          sendResponse({ ok: false, error: '缺少下载权限，请到扩展管理页重新加载扩展' });
+          return;
+        }
+        await xArchiveQueue;
+        const plan = await planXDownload();
+        sendResponse({ ok: true, total: plan.jobs.length });
+        if (plan.jobs.length) runXDownload(plan.jobs, plan.doneSet).catch(() => {});
+      } catch (e) {
+        sendResponse({ ok: false, error: (e && e.message) || String(e) });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'sfb-x-debug') {
+    xDebugQueue = xDebugQueue.then(() => doXDebug(msg)).catch(() => {});
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === 'sfb-x-debug-export') {
+    (async function () {
+      await xDebugQueue;
+      const st = await chrome.storage.local.get({ sfbXDebug: null });
+      sendResponse({ ok: true, debug: st.sfbXDebug || { recs: [], gql: {} }, archiveCount: (await loadXArchive()).length });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'sfb-x-download-stop') {
+    xDl.stop = true;
+    sendResponse({ ok: true });
+    return;
   }
 
   if (msg.type === 'sfb-flush') {

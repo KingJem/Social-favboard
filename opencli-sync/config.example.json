@@ -1,0 +1,47 @@
+{
+  "limit": 30,
+  "obsidianPortRange": [27123, 27124, 27125, 27126, 27127, 27128],
+  "sources": [
+    {
+      "name": "bilibili",
+      "platform": "bilibili",
+      "enabled": true,
+      "allFolders": true,
+      "limit": 30
+    },
+    {
+      "name": "xhs-saved",
+      "platform": "xhs",
+      "enabled": true,
+      "tab": "saved",
+      "limit": 30
+    },
+    {
+      "name": "xhs-liked",
+      "platform": "xhs",
+      "enabled": false,
+      "tab": "liked",
+      "limit": 30
+    },
+    {
+      "name": "douyin-favorite",
+      "platform": "douyin",
+      "enabled": false,
+      "tab": "favorite",
+      "limit": 30
+    },
+    {
+      "name": "douyin-collection",
+      "platform": "douyin",
+      "enabled": false,
+      "tab": "collection",
+      "limit": 30
+    },
+    {
+      "name": "twitter",
+      "platform": "twitter",
+      "enabled": false,
+      "limit": 30
+    }
+  ]
+}

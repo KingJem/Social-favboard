@@ -157,6 +157,104 @@ function archiveX(items) {
   return xArchiveQueue;
 }
 
+/* ---------- 抖音 / B站 / 小红书：本地已知 ID 缓存（增量模式用） ----------
+ * 只存轻量 id 字符串，Obsidian 连着时以插件 /synced 为准并顺手同步刷新；
+ * Obsidian 没开或旧版插件没提供 /synced 时，退回这份本地缓存 + 待发送队列。 */
+const KNOWN_PLATS = new Set(['douyin', 'bilibili', 'xhs']);
+const KNOWN_MAX = 50000;
+let knownQueue = Promise.resolve();
+
+async function loadKnownMap() {
+  const st = await chrome.storage.local.get('sfbKnownIds');
+  const raw = st && st.sfbKnownIds && typeof st.sfbKnownIds === 'object' ? st.sfbKnownIds : {};
+  const out = {};
+  for (const p of KNOWN_PLATS) {
+    out[p] = Array.isArray(raw[p]) ? raw[p].map(String) : [];
+  }
+  return out;
+}
+
+async function doRememberKnown(items) {
+  const byPlat = {};
+  for (const it of items || []) {
+    if (!it || !it.id || !KNOWN_PLATS.has(it.platform)) continue;
+    if (!byPlat[it.platform]) byPlat[it.platform] = [];
+    byPlat[it.platform].push(String(it.id));
+  }
+  const plats = Object.keys(byPlat);
+  if (!plats.length) return;
+
+  const map = await loadKnownMap();
+  let changed = false;
+  for (const p of plats) {
+    const set = new Set(map[p]);
+    let added = false;
+    for (const id of byPlat[p]) {
+      if (!set.has(id)) {
+        set.add(id);
+        added = true;
+      }
+    }
+    if (added) {
+      map[p] = Array.from(set).slice(-KNOWN_MAX);
+      changed = true;
+    }
+  }
+  if (changed) await chrome.storage.local.set({ sfbKnownIds: map });
+}
+
+function rememberKnown(items) {
+  const has = (items || []).some((it) => it && it.id && KNOWN_PLATS.has(it.platform));
+  if (!has) return Promise.resolve();
+  knownQueue = knownQueue.then(() => doRememberKnown(items)).catch(() => {});
+  return knownQueue;
+}
+
+async function fetchSyncedFromBridge(platform) {
+  const b = await getBridge(false);
+  if (!b) return null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${b.port}/synced?platform=${encodeURIComponent(platform)}`, {
+      headers: { 'X-SFB-Token': b.token },
+    });
+    if (res.status === 401) {
+      bridgeCache = null;
+      await chrome.storage.local.remove(['sfbPort', 'sfbToken']);
+      return null;
+    }
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (j && j.ok && Array.isArray(j.ids)) return j.ids.map(String);
+  } catch (e) {
+    /* 插件未开或旧版无此端点，走本地降级 */
+  }
+  return null;
+}
+
+async function getKnownForPlatform(platform) {
+  await knownQueue;
+  const pending = await loadPending();
+  const pendingIds = pending.filter((it) => it && it.platform === platform && it.id).map((it) => String(it.id));
+  const remoteIds = await fetchSyncedFromBridge(platform);
+
+  if (remoteIds !== null) {
+    const merged = Array.from(new Set(remoteIds.concat(pendingIds))).slice(-KNOWN_MAX);
+    /* 连上 Obsidian 时以插件真实记录刷新本地缓存，清空/重建去重记录能立刻生效 */
+    knownQueue = knownQueue
+      .then(async () => {
+        const map = await loadKnownMap();
+        map[platform] = merged;
+        await chrome.storage.local.set({ sfbKnownIds: map });
+      })
+      .catch(() => {});
+    return { ids: merged, source: 'obsidian' };
+  }
+
+  const map = await loadKnownMap();
+  const merged = Array.from(new Set((map[platform] || []).concat(pendingIds))).slice(-KNOWN_MAX);
+  return { ids: merged, source: 'local' };
+}
+
 /* ---------- 推特书签原图下载 ----------
  * 存档里记的是页面给的图片地址（中等尺寸）。推特图片换成 name=orig 就是上传时的原图。
  * 用浏览器自己的下载功能存到「下载/twitter-bookmarks/」，文件名 <用户名>-<推文id>-<第几张>.<扩展名>。
@@ -267,8 +365,9 @@ async function postItems(items) {
 }
 
 async function handleItems(incoming) {
-  /* 先存档再转发：Obsidian 没开导致下面抛错时，书签也已经留底了 */
+  /* 先存档再转发：Obsidian 没开导致下面抛错时，书签和已知 ID 也已经留底了 */
   await archiveX(incoming);
+  await rememberKnown(incoming);
 
   const existing = await loadPending();
   const map = new Map();
@@ -422,6 +521,31 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
         sendResponse({ ids: ids, complete: !!st.sfbXComplete && ids.length > 0 });
       } catch (e) {
         sendResponse({ ids: [], complete: false });
+      }
+    })();
+    return true;
+  }
+
+  /* 抖音 / B站 / 小红书（及推特）列表页打开时获取历史已知 ID，用于增量模式自动停滚 */
+  if (msg.type === 'sfb-known') {
+    (async function () {
+      try {
+        const plat = String(msg.platform || '');
+        if (plat === 'twitter') {
+          await xArchiveQueue;
+          const st = await chrome.storage.local.get('sfbXComplete');
+          const ids = (await loadXArchive()).map((r) => r.id);
+          sendResponse({ ids: ids, complete: !!st.sfbXComplete && ids.length > 0, source: 'archive' });
+          return;
+        }
+        if (KNOWN_PLATS.has(plat)) {
+          const r = await getKnownForPlatform(plat);
+          sendResponse({ ids: r.ids, complete: false, source: r.source });
+          return;
+        }
+        sendResponse({ ids: [], complete: false, source: 'none' });
+      } catch (e) {
+        sendResponse({ ids: [], complete: false, source: 'error' });
       }
     })();
     return true;

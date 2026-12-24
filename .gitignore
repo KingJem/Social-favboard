@@ -34,3 +34,6 @@ Skill制作提示词.md
 # 内部草稿与备忘
 定位备忘.md
 README草稿.md
+
+# OpenCLI 本地同步个人配置（从 config.example.json 生成）
+opencli-sync/config.json

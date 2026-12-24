@@ -98,9 +98,9 @@
     <input id="autoSec" type="number" min="3" max="300" step="1" value="8">
     <span>秒</span>
   </div>
-  <label class="autoRow"><input id="autoIncr" type="checkbox" checked> <span>碰到上次已收过的书签就停（增量模式，仅推特）</span></label>
+  <label class="autoRow"><input id="autoIncr" type="checkbox" checked> <span>碰到上次已收过的内容就停（增量模式）</span></label>
   <button id="autoBtn" disabled>开始自动滚动</button>
-  <p class="hint tight" id="autoHint">直接滚到列表底部触发下一页，等接口返回后再等设定的秒数。是否到底看接口返回，到底自动停。关掉弹窗也会继续，刷新页面即停止。</p>
+  <p class="hint tight" id="autoHint">直接滚到列表底部触发下一页，每页间隔为设定秒数。抖音 / 小红书 / B站 / 推特均支持增量模式，连续 2 页全为已收过的内容或到底自动停。关掉弹窗也会继续，刷新页面即停止。</p>
 
   <div class="row section"><span>已存推特书签</span><b id="xCount">0</b></div>
   <div class="trio">

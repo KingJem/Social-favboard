@@ -450,7 +450,7 @@
           const it = tweetToItem(res);
           if (it) out.push(it);
         }
-      } else if (/note\/user_posted|user\/(collected|liked)|note\/feed|liked_list|collect_list|collected|liked/i.test(url)) {
+      } else if (/note\/user_posted|user\/(collected|liked)|note\/(collect|like)\/page|note\/feed|liked_list|collect_list|collected|liked/i.test(url)) {
         const dd = d.data || d;
         const list = dd.notes || dd.items || [];
         for (const it of list) {
@@ -510,6 +510,7 @@
     for (const it of items) if (add(it)) n++;
     if (PLAT === 'twitter') reportXDebug(m.u || '', m.d, items.length, n);
     if (PLAT === 'twitter' && isTwitterListApi(m.u || '')) onXPage(m.u || '', m.d, items);
+    else if (PLAT !== 'twitter') onListPage(m.u || '', m.d, items);
     if (n) {
       bump(n);
       scheduleFlush();
@@ -524,8 +525,6 @@
       /* 测试环境没有 postMessage */
     }
   }
-  if (PLAT === 'twitter') loadKnownX(sayReady);
-  else sayReady();
 
   /* ---------- 推特诊断 ----------
      每收到一个书签接口响应，记一笔：查询名、里面有多少条 tweet_results、解析出多少、新增多少、
@@ -707,6 +706,10 @@
         url: PLAT === 'xhs' ? xhsUrl(id, href, '', '') : makeUrl(id),
         duration: 0,
       })) {
+        if (!knownIds.has(id) && !sessionNewIds.has(id)) {
+          sessionNewIds.add(id);
+          listPage.fresh++;
+        }
         added++;
       }
     }
@@ -1004,6 +1007,135 @@
     }
   }
 
+  /* ---------- 抖音 / B站 / 小红书：增量进度追踪 ----------
+     knownIds：打开页面前已收过的历史 id（优先来自 Obsidian 插件 /synced，离线时退回扩展本地缓存）。
+     sessionNewIds：本次会话新抓到的 id，避免同一新条被重复统计，也避免误当成「历史旧条」。
+     连续 2 页全命中历史 id → 判定已接上上次进度；接口明确返回 has_more=false/0 → 判定真到底。 */
+  const knownIds = new Set();
+  const sessionNewIds = new Set();
+  const listPage = {
+    seq: 0,
+    empty: false,
+    oldStreak: 0,
+    fresh: 0,
+    caught: false,
+    scope: '',
+    domOldStreak: 0,
+    domLastSeen: 0,
+    domLastFresh: 0,
+  };
+  const LIST_CAUGHT_PAGES = 2;
+
+  function queryParam(u, name) {
+    try {
+      const q = String(u || '').split('?')[1] || '';
+      for (const kv of q.split('&')) {
+        const [k, v] = kv.split('=');
+        if (k === name) return decodeURIComponent(v || '');
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return '';
+  }
+
+  function listApiInfo(url, d) {
+    if (!d || typeof d !== 'object') return null;
+    const u = String(url || '');
+    if (PLAT === 'douyin' && /aweme\/v1\/web\/aweme\/(favorite|collection)/i.test(u)) {
+      if (d.status_code !== undefined && d.status_code !== 0) return null;
+      const list = d.aweme_list || (d.data && d.data.aweme_list);
+      if (!Array.isArray(list)) return null;
+      const hm = d.has_more !== undefined ? d.has_more : d.data && d.data.has_more;
+      const kind = /collection/i.test(u) ? 'collection' : 'favorite';
+      return { noMore: hm === false || hm === 0, scope: `douyin:${kind}:${location.pathname || ''}` };
+    }
+    if (PLAT === 'bilibili' && /fav\/resource\/list/i.test(u)) {
+      if (d.code !== undefined && d.code !== 0) return null;
+      const dd = d.data || d;
+      if (!dd || !Array.isArray(dd.medias)) return null;
+      const hm = dd.has_more;
+      const fid = queryParam(u, 'media_id') || queryParam(location.href || '', 'fid') || '';
+      return { noMore: hm === false || hm === 0, scope: `bilibili:${fid}` };
+    }
+    if (PLAT === 'xhs' && /note\/user_posted|user\/(collected|liked)|note\/(collect|like)\/page|note\/feed|liked_list|collect_list|collected|liked/i.test(u)) {
+      if (d.success === false || (d.code !== undefined && d.code !== 0)) return null;
+      const dd = d.data || d;
+      if (!dd || (!Array.isArray(dd.notes) && !Array.isArray(dd.items))) return null;
+      const hm = dd.has_more;
+      const kind = /collect/i.test(u) ? 'collect' : /like/i.test(u) ? 'like' : 'other';
+      return { noMore: hm === false || hm === 0, scope: `xhs:${kind}:${location.pathname || ''}` };
+    }
+    return null;
+  }
+
+  function onListPage(url, d, items) {
+    if (paused || !autoPageOk()) return;
+    const info = listApiInfo(url, d);
+    if (!info) return;
+    listPage.seq++;
+
+    if (listPage.scope && listPage.scope !== info.scope) {
+      /* 同页切换了收藏夹或喜欢/收藏 Tab，重新开始计数 */
+      listPage.oldStreak = 0;
+      listPage.caught = false;
+      listPage.empty = false;
+    }
+    listPage.scope = info.scope;
+
+    let knownCount = 0;
+    for (const it of items) {
+      if (knownIds.has(it.id)) {
+        knownCount++;
+      } else if (!sessionNewIds.has(it.id)) {
+        sessionNewIds.add(it.id);
+        listPage.fresh++;
+      }
+    }
+
+    if (items.length) {
+      if (knownIds.size > 0 && knownCount === items.length) listPage.oldStreak++;
+      else listPage.oldStreak = 0;
+    }
+
+    if (info.noMore) {
+      listPage.empty = true;
+      banner(`列表已经全部滚完（接口返回了最后一页）。这次新增 ${listPage.fresh} 条。`);
+      if (auto.on) stopAuto('end');
+      return;
+    }
+
+    if (!listPage.caught && knownIds.size > 0 && listPage.oldStreak >= LIST_CAUGHT_PAGES) {
+      listPage.caught = true;
+      banner(`已接上上次的进度：这次新增 ${listPage.fresh} 条，再往下都是已经收过的内容。`);
+      if (auto.on && auto.incr) stopAuto('caught');
+    }
+  }
+
+  function loadKnownPlatform(done) {
+    let fired = false;
+    const fire = () => {
+      if (!fired) {
+        fired = true;
+        done();
+      }
+    };
+    if (typeof chrome === 'undefined' || !chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
+      fire();
+      return;
+    }
+    setTimeout(fire, 1500);
+    try {
+      chrome.runtime.sendMessage({ type: 'sfb-known', platform: PLAT }, (res) => {
+        void chrome.runtime.lastError;
+        if (res && Array.isArray(res.ids)) for (const id of res.ids) knownIds.add(String(id));
+        fire();
+      });
+    } catch (e) {
+      fire();
+    }
+  }
+
   /* 已知 id 读完之前先别让 inject.js 补发早期响应，否则第一页会被当成「全是新的」 */
   function loadKnownX(done) {
     let fired = false;
@@ -1073,7 +1205,8 @@
       count: seen.size,
       reason: auto.reason,
       sec: auto.sec,
-      fresh: xPage.fresh,
+      fresh: PLAT === 'twitter' ? xPage.fresh : listPage.fresh,
+      knownCount: PLAT === 'twitter' ? knownX.size : knownIds.size,
       complete: xComplete,
       pageOk: !pageOk || !!pageOk(),
     };
@@ -1097,6 +1230,12 @@
     auto.nudged = false;
     auto.mode = 'scroll';
     auto.nudges = 0;
+    if (PLAT !== 'twitter') {
+      listPage.caught = false;
+      listPage.domOldStreak = 0;
+      listPage.domLastSeen = seen.size;
+      listPage.domLastFresh = listPage.fresh;
+    }
     if (paused) {
       auto.reason = 'paused';
       return;
@@ -1176,8 +1315,20 @@
     auto.timer = setTimeout(autoStep, 1000);
   }
 
-  /* 其他平台：同样直接滚到底，没有接口信号，按页面停滞判断到底 */
+  /* 其他平台：同样直接滚到底；有列表接口时靠 onListPage 判增量/到底，纯 DOM 时也按已知 id 判增量，兜底按停滞判到底 */
   function autoStepGeneric(el) {
+    if (listPage.seq === 0 && knownIds.size > 0 && seen.size > listPage.domLastSeen) {
+      if (listPage.fresh === listPage.domLastFresh) listPage.domOldStreak++;
+      else listPage.domOldStreak = 0;
+      listPage.domLastSeen = seen.size;
+      listPage.domLastFresh = listPage.fresh;
+      if (!listPage.caught && listPage.domOldStreak >= LIST_CAUGHT_PAGES) {
+        listPage.caught = true;
+        banner(`已接上上次的进度：这次新增 ${listPage.fresh} 条，再往下都是已经收过的内容。`);
+        if (auto.incr) return stopAuto('caught');
+      }
+    }
+
     const view = viewOf(el);
     const h = el.scrollHeight;
     const atBottom = el.scrollTop + view >= h - 4;
@@ -1279,6 +1430,11 @@
     xPage,
     knownX,
     onXPage,
+    knownIds,
+    sessionNewIds,
+    listPage,
+    listApiInfo,
+    onListPage,
     PAGE_OK,
     add,
     setPaused: function (p) {
@@ -1288,6 +1444,10 @@
       return paused;
     },
   };
+
+  /* 等 knownX / knownIds / listPage 全部初始化后再加载历史 ID 并通知 inject.js 补发缓存响应 */
+  if (PLAT === 'twitter') loadKnownX(sayReady);
+  else loadKnownPlatform(sayReady);
 
   if (document.body) watchPause();
   else document.addEventListener('DOMContentLoaded', watchPause, { once: true });

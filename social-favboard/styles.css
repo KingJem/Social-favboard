@@ -266,3 +266,110 @@
   border-color: var(--interactive-accent);
   outline: none;
 }
+
+/* ===== 白板底部二合一左右切换悬浮条 ===== */
+
+.sfb-nav-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  backdrop-filter: blur(8px);
+  user-select: none;
+  max-width: calc(100% - 28px);
+}
+
+.sfb-nav-bar.is-collapsed {
+  left: auto;
+  right: 18px;
+  transform: none;
+  padding: 3px 6px;
+}
+
+.sfb-nav-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sfb-nav-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--background-modifier-border);
+  margin: 0 2px;
+  flex: none;
+}
+
+.sfb-nav-btn,
+.sfb-nav-counter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+.sfb-nav-btn:hover:not(:disabled),
+.sfb-nav-counter:hover {
+  background: var(--background-modifier-hover);
+}
+
+.sfb-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.sfb-nav-pill {
+  font-weight: 500;
+  padding: 0 10px;
+}
+
+.sfb-nav-select {
+  height: 28px;
+  max-width: 180px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.sfb-nav-counter {
+  font-variant-numeric: tabular-nums;
+  min-width: 64px;
+  color: var(--text-muted);
+}
+
+.sfb-nav-jump {
+  width: 64px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--interactive-accent);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12.5px;
+  text-align: center;
+  outline: none;
+}

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Social Favboard",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "description": "在你自己的浏览器里读取抖音 / B站 / 小红书的喜欢与收藏、推特（X）的书签，发送给 Obsidian 插件整理成白板，推特书签还可直接导出成文件。不额外请求任何平台接口。",
   "permissions": ["storage", "unlimitedStorage", "downloads"],
   "host_permissions": [

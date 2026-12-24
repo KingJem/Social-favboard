@@ -133,11 +133,14 @@ const DEFAULT_SETTINGS = {
   importSource: '',
   /* 自动监控 Skill 输出文件，变化后自动写入默认白板 */
   autoImport: false,
-  /* AI 整理：支持 OpenAI 兼容接口 & Anthropic 接口，按话题拆成独立白板并移动封面 */
+  /* AI 整理：支持 OpenAI 兼容接口 & Anthropic 接口，可保存多套 API 端点与服务端模型列表 */
   aiProvider: 'openai',
   aiApiKey: '',
   aiBaseUrl: AI_PROVIDER_DEFAULTS.openai.baseUrl,
   aiModel: AI_PROVIDER_DEFAULTS.openai.model,
+  /* 已保存的 API 端点预设：[{ id, name, provider, baseUrl, apiKey, model, models: [] }] */
+  aiEndpoints: [],
+  activeAiEndpointId: '',
   /* 已有分类组（逗号分隔）。整理时会读取已有分类组，AI 发现新话题时也会自动追加进来 */
   aiCategories: '',
   /* 允许 AI 在已有分类组之外自动补充新分类 */
@@ -147,6 +150,15 @@ const DEFAULT_SETTINGS = {
   /* 默认按话题把卡片拆进独立分类白板（关闭则在原白板建分组框） */
   aiSplit: true,
   aiSplitFolder: '',
+  /* 收件箱满额自动触发 AI 整理（可勾选） */
+  autoAiOrganize: false,
+  autoAiThreshold: 30,
+  /* 双轨输出（可独立勾选）：写入 Canvas 白板 / 写入 Markdown 资料库 */
+  writeToCanvas: true,
+  mdArchiveEnabled: false,
+  mdArchiveFolder: '收藏资料库',
+  mdArchiveByPlatform: true,
+  mdArchiveBase: true,
   /* 上一次 AI 整理建的分组框/分类名 */
   aiGroups: [],
   /* Skill 排版方式已移除，统一使用生成文件后导入 */
@@ -156,6 +168,11 @@ const DEFAULT_SETTINGS = {
   gapX: 80,
   gapY: 90,
   textHeight: 176,
+  /* 文字卡片按内容长度与卡片宽度自动估算高度，避免长文截断或短文留大白边 */
+  autoCardHeight: true,
+  /* 白板底部二合一左右切换悬浮条（分类白板切换 + 白板内卡片逐张聚焦） */
+  showCanvasNavBar: true,
+  navBarCollapsed: false,
   batchLimit: 30,
   autoWrite: false,
   dedupe: true,
@@ -484,11 +501,399 @@ function buildCardText(card, topic) {
   return lines.join('\n');
 }
 
+function yamlStr(v) {
+  return JSON.stringify(String(v == null ? '' : v));
+}
+
+function mdCoverFileName(imagePath) {
+  const s = String(imagePath || '').trim().replace(/\\/g, '/');
+  if (!s) return '';
+  const idx = s.lastIndexOf('/');
+  return idx === -1 ? s : s.slice(idx + 1);
+}
+
+function markdownNotePath(card, settings) {
+  const root = normalizePath((settings && settings.mdArchiveFolder) || '收藏资料库');
+  const label = PLATFORM_LABEL[card.platform] || card.platform || '其他';
+  const dir = settings && settings.mdArchiveByPlatform !== false ? normalizePath(`${root}/${label}`) : root;
+  const day = fmtDay(card.at) || fmtDay(Date.now());
+  const rawTitle = String(card.title || '').replace(/\s+/g, ' ').trim();
+  const titlePart = safeName(rawTitle.slice(0, 42)) || '无标题';
+  const idPart = safeName(String(card.id || 'item')).slice(-24);
+  const fileName = `${day}-${titlePart}-${idPart}.md`;
+  return { dir, path: normalizePath(`${dir}/${fileName}`), fileName };
+}
+
+function buildMarkdownNote(card, topic) {
+  const label = PLATFORM_LABEL[card.platform] || '视频';
+  const day = fmtDay(card.at) || fmtDay(Date.now());
+  const coverName = mdCoverFileName(card.imagePath);
+  const dur = card.duration ? fmtDuration(card.duration) : '';
+  const tags = [];
+  if (topic && topic.name && topic.name !== '未分类') tags.push(String(topic.name).replace(/\s+/g, ''));
+  if (Array.isArray(card.tags)) {
+    for (const t of card.tags) {
+      const clean = String(t || '').replace(/^#/, '').replace(/\s+/g, '').trim();
+      if (clean && !tags.includes(clean)) tags.push(clean);
+    }
+  }
+
+  const fm = [
+    '---',
+    `id: ${yamlStr(card.id || '')}`,
+    `platform: ${yamlStr(label)}`,
+    `platform_key: ${yamlStr(card.platform || '')}`,
+    `author: ${yamlStr(card.author || '')}`,
+    `url: ${yamlStr(card.url || '')}`,
+  ];
+  if (coverName) fm.push(`cover: ${yamlStr(`[[${coverName}]]`)}`);
+  if (dur) fm.push(`duration: ${yamlStr(dur)}`);
+  fm.push(`collected: ${day}`);
+  if (tags.length) {
+    fm.push('tags:');
+    for (const t of tags.slice(0, 12)) fm.push(`  - ${yamlStr(t)}`);
+  }
+  fm.push('---', '');
+
+  const body = [`# ${card.title || '（无标题）'}`, ''];
+  if (coverName) body.push(`![[${coverName}]]`, '');
+  body.push(`- **平台**：${label}`);
+  if (card.author) body.push(`- **作者**：${card.author}`);
+  if (dur) body.push(`- **时长**：${dur}`);
+  body.push(`- **收录日期**：${day}`);
+
+  const isXhs = card.platform === 'xhs';
+  const hasTok = isXhs && /xsec_token=/i.test(card.url || '');
+  if (card.platform === 'twitter') {
+    body.push(`- **原链接**：[▶ 打开原帖](${card.url})`);
+  } else if (isXhs && card.title) {
+    if (hasTok) {
+      body.push(`- **原链接**：[▶ 打开原帖](${card.url}) · [🔍 按标题搜索](${xhsSearchUrl(card.title)})`);
+    } else {
+      body.push(`- **原链接**：[🔍 在小红书搜索这条](${xhsSearchUrl(card.title)})`);
+    }
+  } else if (card.url) {
+    body.push(`- **原链接**：[▶ 打开原视频](${card.url})`);
+  }
+  body.push('');
+  return fm.join('\n') + body.join('\n');
+}
+
+function buildBasesFile(folder) {
+  const clean = normalizePath(folder || '收藏资料库').replace(/\/+$/, '');
+  return [
+    'filters:',
+    '  and:',
+    `    - file.inFolder(${JSON.stringify(clean)})`,
+    '    - file.ext == "md"',
+    'properties:',
+    '  category:',
+    '    displayName: 主题',
+    '  platform:',
+    '    displayName: 平台',
+    '  author:',
+    '    displayName: 作者',
+    '  collected:',
+    '    displayName: 收录日期',
+    '  duration:',
+    '    displayName: 时长',
+    'views:',
+    '  - type: cards',
+    '    name: 全部收藏',
+    '    image: note.cover',
+    '    cardSize: 240',
+    '    order:',
+    '      - file.name',
+    '      - category',
+    '      - platform',
+    '      - author',
+    '      - collected',
+    '  - type: cards',
+    '    name: B站',
+    '    filters:',
+    '      and:',
+    '        - platform_key == "bilibili"',
+    '    image: note.cover',
+    '    cardSize: 240',
+    '  - type: cards',
+    '    name: 小红书',
+    '    filters:',
+    '      and:',
+    '        - platform_key == "xhs"',
+    '    image: note.cover',
+    '    cardSize: 240',
+    '  - type: cards',
+    '    name: 抖音',
+    '    filters:',
+    '      and:',
+    '        - platform_key == "douyin"',
+    '    image: note.cover',
+    '    cardSize: 240',
+    '  - type: cards',
+    '    name: 推特',
+    '    filters:',
+    '      and:',
+    '        - platform_key == "twitter"',
+    '    image: note.cover',
+    '    cardSize: 240',
+    '  - type: table',
+    '    name: 表格检索',
+    '    order:',
+    '      - file.name',
+    '      - category',
+    '      - platform',
+    '      - author',
+    '      - duration',
+    '      - collected',
+    '      - tags',
+    '',
+  ].join('\n');
+}
+
+function unquoteYamlVal(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    try {
+      return s.startsWith('"') ? JSON.parse(s) : s.slice(1, -1);
+    } catch (e) {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function extractIdFromMarkdown(text) {
+  const s = String(text || '');
+  const fmMatch = s.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) return null;
+  const fm = fmMatch[1];
+  const pm = fm.match(/^platform_key:\s*(.+)$/m);
+  const im = fm.match(/^id:\s*(.+)$/m);
+  if (!pm || !im) return null;
+  const platform = unquoteYamlVal(pm[1]);
+  const id = unquoteYamlVal(im[1]);
+  if (!PLATFORM_KEYS.includes(platform) || !id) return null;
+  return { platform, id };
+}
+
+function extractMarkdownCardMeta(text) {
+  const base = extractIdFromMarkdown(text);
+  if (!base) return null;
+  const s = String(text || '');
+  const fmMatch = s.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const fm = fmMatch ? fmMatch[1] : '';
+  const body = fmMatch ? s.slice(fmMatch[0].length) : s;
+  const titleM = body.match(/^#\s+(.+)$/m);
+  const authorM = fm.match(/^author:\s*(.+)$/m);
+  const catM = fm.match(/^category:\s*(.+)$/m);
+  const tags = [];
+  const tagsBlock = fm.match(/^tags:\s*\r?\n((?:\s+-\s+.+\r?\n?)*)/m);
+  if (tagsBlock) {
+    for (const line of tagsBlock[1].split(/\r?\n/)) {
+      const m = line.match(/^\s+-\s+(.+)$/);
+      if (m) {
+        const t = unquoteYamlVal(m[1]).replace(/^#/, '').trim();
+        if (t) tags.push(t);
+      }
+    }
+  }
+  return {
+    id: base.id,
+    platform: base.platform,
+    title: titleM ? titleM[1].trim() : '',
+    author: authorM ? unquoteYamlVal(authorM[1]) : '',
+    category: catM ? unquoteYamlVal(catM[1]) : '',
+    tags,
+  };
+}
+
+function setMarkdownCategory(text, category) {
+  const s = String(text || '');
+  const catLine = `category: ${yamlStr(category)}`;
+  const fmMatch = s.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
+  if (!fmMatch) return `---\n${catLine}\n---\n${s}`;
+  let body = fmMatch[2];
+  if (/^category:\s*.*$/m.test(body)) {
+    body = body.replace(/^category:\s*.*$/m, catLine);
+  } else {
+    body = body + '\n' + catLine;
+  }
+  return fmMatch[1] + body + fmMatch[3] + s.slice(fmMatch[0].length);
+}
+
+function buildIdCategoryMapFromUnits(units, assign) {
+  const out = new Map();
+  for (const u of units || []) {
+    const t = u.nodes && u.nodes[u.nodes.length - 1];
+    if (!t) continue;
+    const cat = cleanCategoryName(assign.get(t.id));
+    if (!cat) continue;
+    const got = extractIdsFromCanvas({ nodes: u.nodes });
+    for (const k of PLATFORM_KEYS) {
+      for (const id of got[k]) {
+        out.set(`${k}:${id}`, cat);
+      }
+    }
+  }
+  return out;
+}
+
+async function syncMarkdownCategories(app, settings, idCatMap) {
+  if (!settings || !settings.mdArchiveEnabled || !idCatMap || !idCatMap.size) {
+    return { moved: 0, updated: 0 };
+  }
+  const mdRoot = normalizePath(settings.mdArchiveFolder || '收藏资料库').replace(/\/+$/, '');
+  let files = [];
+  try {
+    files = app.vault
+      .getFiles()
+      .filter((f) => f.extension === 'md' && (f.path === mdRoot || f.path.startsWith(mdRoot + '/')));
+  } catch (e) {
+    return { moved: 0, updated: 0 };
+  }
+
+  let moved = 0;
+  let updated = 0;
+  for (const f of files) {
+    let content;
+    try {
+      content = await app.vault.read(f);
+    } catch (e) {
+      continue;
+    }
+    const meta = extractMarkdownCardMeta(content);
+    if (!meta) continue;
+    const cat = idCatMap.get(`${meta.platform}:${meta.id}`);
+    if (!cat) continue;
+
+    if (meta.category !== cat) {
+      try {
+        await app.vault.modify(f, setMarkdownCategory(content, cat));
+        updated++;
+      } catch (e) {
+        /* 写属性失败不拦后续 */
+      }
+    }
+
+    const catDir = normalizePath(`${mdRoot}/${safeName(cat) || '其他'}`);
+    const fileName = f.path.split('/').pop();
+    const targetPath = normalizePath(`${catDir}/${fileName}`);
+    if (targetPath !== f.path && !app.vault.getAbstractFileByPath(targetPath)) {
+      try {
+        await ensureFolder(app, catDir);
+        await app.fileManager.renameFile(f, targetPath);
+        moved++;
+      } catch (e) {
+        /* 移动失败不中断其它文件 */
+      }
+    }
+  }
+  return { moved, updated };
+}
+
+/**
+ * 按 Obsidian Canvas 实际渲染样式估算文字卡片所需高度（px）。
+ * - 剥离 Markdown 链接里的 URL（只按可见文字折行）
+ * - 区分全角/中文与半角字符宽度、加粗标题微增宽、列表缩进、段落间距
+ */
+function estimateTextCardHeight(text, width, opts) {
+  const o = opts || {};
+  const minH = Number.isFinite(o.minH) ? o.minH : 110;
+  const maxH = Number.isFinite(o.maxH) ? o.maxH : 720;
+  const innerW = Math.max(100, (Number(width) || 340) - 48);
+  const rawLines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+
+  let totalLines = 0;
+  let paraGaps = 0;
+  let prevBlank = true;
+
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (!prevBlank) {
+        paraGaps++;
+        prevBlank = true;
+      }
+      continue;
+    }
+    prevBlank = false;
+
+    const isHeading = /^#{1,6}\s+/.test(trimmed);
+    const isList = /^(?:[-*+]|\d+\.)\s+/.test(trimmed);
+    const isBold = /^\*\*[\s\S]+\*\*$/.test(trimmed) || (trimmed.match(/\*\*/g) || []).length >= 2;
+
+    /* Markdown 链接与 wikilink 折算为页面实际显示的文字 */
+    let vis = trimmed
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^(?:[-*+]|\d+\.)\s+/, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, '$1')
+      .replace(/\[\[([^\]]+)\]\]/g, '$1')
+      .replace(/[*_`~]/g, '');
+
+    let px = isList ? 22 : 0;
+    const scale = isHeading ? 1.25 : isBold ? 1.06 : 1;
+    for (let i = 0; i < vis.length; i++) {
+      const code = vis.charCodeAt(i);
+      if (code >= 0x1100) px += 16 * scale;
+      else if (code >= 65 && code <= 90) px += 9.5 * scale;
+      else px += 8 * scale;
+    }
+    const wrapped = Math.max(1, Math.ceil(px / innerW));
+    totalLines += wrapped;
+  }
+
+  if (totalLines === 0) return minH;
+  const h = Math.round(48 + totalLines * 24 + paraGaps * 14);
+  return Math.max(minH, Math.min(maxH, h));
+}
+
+function cardTextHeight(text, width, settings) {
+  if (settings && settings.autoCardHeight === false) {
+    return Math.max(80, Number(settings.textHeight) || 176);
+  }
+  return estimateTextCardHeight(text, width, { minH: 110, maxH: 720 });
+}
+
+/** 对已收集的卡片单元按各自文字内容与宽度重新适配高度（保持图在上、文在下间距 10） */
+function fitUnitsHeight(units, settings) {
+  if (!settings || settings.autoCardHeight === false) return 0;
+  let changed = 0;
+  for (const u of units || []) {
+    if (!u || !Array.isArray(u.nodes) || !u.nodes.length) continue;
+    const t = u.nodes[u.nodes.length - 1];
+    if (!t || t.type !== 'text') continue;
+    const w = num(t.width) || settings.cardWidth || 340;
+    const nextH = cardTextHeight(t.text, w, settings);
+    if (Math.abs(num(t.height) - nextH) >= 1) {
+      t.height = nextH;
+      changed++;
+    }
+    if (u.nodes.length >= 2 && u.nodes[0].type === 'file') {
+      const img = u.nodes[0];
+      const ih = num(img.height);
+      const iw = num(img.width);
+      u.offsets = [
+        { x: 0, y: 0 },
+        { x: 0, y: ih + 10 },
+      ];
+      u.w = Math.max(iw, w);
+      u.h = ih + 10 + nextH;
+    } else {
+      u.offsets = [{ x: 0, y: 0 }];
+      u.w = w;
+      u.h = nextH;
+    }
+  }
+  return changed;
+}
+
 function buildNodes(existingNodes, cards, settings, topic) {
   const w = settings.cardWidth;
   const gapX = settings.gapX;
   const gapY = settings.gapY;
-  const textH = settings.textHeight;
   const perRow = Math.max(1, settings.maxPerRow);
 
   let baseX = 0;
@@ -526,10 +931,12 @@ function buildNodes(existingNodes, cards, settings, topic) {
       nodes.push({ id: uid(), type: 'file', file: c.imagePath, x, y: rowY, width: w, height: imgH });
     }
 
+    const cardText = buildCardText(c, topic);
+    const textH = cardTextHeight(cardText, w, settings);
     nodes.push({
       id: uid(),
       type: 'text',
-      text: buildCardText(c, topic),
+      text: cardText,
       x,
       y: rowY + (c.imagePath ? imgH + 10 : 0),
       width: w,
@@ -537,7 +944,7 @@ function buildNodes(existingNodes, cards, settings, topic) {
       color: (topic && topic.color) || '5',
     });
 
-    rowH = Math.max(rowH, imgH + 10 + textH);
+    rowH = Math.max(rowH, (imgH ? imgH + 10 : 0) + textH);
     col++;
     if (col >= perRow) {
       col = 0;
@@ -810,17 +1217,19 @@ function pushCardNodes(nodes, card, pos, settings, color) {
   if (imgH) {
     nodes.push({ id: uid(), type: 'file', file: card.imagePath, x: pos.x, y: pos.y, width: w, height: imgH });
   }
+  const cardText = buildCardText(card, card._topic);
+  const textH = cardTextHeight(cardText, w, settings);
   nodes.push({
     id: uid(),
     type: 'text',
-    text: buildCardText(card, card._topic),
+    text: cardText,
     x: pos.x,
     y: pos.y + (imgH ? imgH + 10 : 0),
     width: w,
-    height: settings.textHeight,
+    height: textH,
     color: color || '5',
   });
-  return imgH ? imgH + 10 + settings.textHeight : settings.textHeight;
+  return imgH ? imgH + 10 + textH : textH;
 }
 
 /** 在分组框里找一个不压住任何卡片的空位（必要时往下长） */
@@ -912,7 +1321,8 @@ function buildClassifiedNodes(existingNodes, cards, settings, rules) {
     const b = buckets.get(name);
     const items = b.cards.map((c) => {
       const imgH = cardImgH(c, w);
-      return { item: c, h: imgH ? imgH + 10 + settings.textHeight : settings.textHeight };
+      const textH = cardTextHeight(buildCardText(c, c._topic), w, settings);
+      return { item: c, h: imgH ? imgH + 10 + textH : textH };
     });
 
     const g = groups.find((x) => x.label === name);
@@ -1009,6 +1419,7 @@ async function organizeCanvas(app, canvasPath, settings, plan) {
   /* 先拆掉上一次自动建的分组框（同名且是 group 的），卡片本身还在，随后再重排 */
   const kept = data.nodes.filter((n) => !(n.type === 'group' && names.has(n.label)));
   const units = collectUnits(kept);
+  fitUnitsHeight(units, settings);
 
   const buckets = new Map();
   for (const r of rules) buckets.set(r.name, { name: r.name, color: r.color, units: [] });
@@ -1376,6 +1787,8 @@ function appendUnits(nodes, units, settings) {
     perRow = Math.max(settings.maxPerRow, Math.ceil(Math.sqrt(fresh.length * 2)));
   }
 
+  fitUnitsHeight(fresh, settings);
+
   const lay = layoutUnits(
     fresh.map((u) => ({ item: u, h: u.h, w: u.w })),
     settings,
@@ -1575,7 +1988,8 @@ async function splitToCanvases(app, canvasPath, settings, plan) {
   if (all.length) {
     const old = latest.nodes.find((n) => n.id === AI_INDEX_ID) || data.nodes.find((n) => n.id === AI_INDEX_ID);
     const lines = ['**分类白板**', ''].concat(all.map((name) => `- [[${folder}/${name}.canvas|${name}]]`));
-    const h = Math.max(120, 90 + all.length * 30);
+    const indexText = lines.join('\n');
+    const h = estimateTextCardHeight(indexText, 360, { minH: 120, maxH: 2400 });
     let x = 0;
     let y = 0;
     if (old) {
@@ -1587,7 +2001,7 @@ async function splitToCanvases(app, canvasPath, settings, plan) {
       x = minLeftOf(rest);
       y = top - h - 120;
     }
-    rest.unshift({ id: AI_INDEX_ID, type: 'text', text: lines.join('\n'), x, y, width: 360, height: h, color: '4' });
+    rest.unshift({ id: AI_INDEX_ID, type: 'text', text: indexText, x, y, width: 360, height: h, color: '4' });
   }
 
   let verified = true;
@@ -1617,6 +2031,172 @@ async function splitToCanvases(app, canvasPath, settings, plan) {
   }
 
   return { cards, canvases: order.length - failed.length, created, covers, dupes, failed, verified, folder };
+}
+
+/**
+ * 重新适配单块已有白板中所有卡片（及分类目录卡）的高度，并按无重叠网格重排。
+ * 保留非卡片节点（用户手写笔记、自定义图片、分组框）；若有分组框则仅原地更新高度不打乱用户分组。
+ */
+async function fitCanvasCardHeights(app, canvasPath, settings) {
+  const data = await readCanvas(app, canvasPath);
+  const nodes = Array.isArray(data.nodes) ? data.nodes.map((n) => Object.assign({}, n)) : [];
+  const forceSettings = Object.assign({}, settings, { autoCardHeight: true });
+
+  let indexUpdated = 0;
+  for (const n of nodes) {
+    if (n.id === AI_INDEX_ID && n.type === 'text') {
+      const nextH = estimateTextCardHeight(n.text, num(n.width) || 360, { minH: 120, maxH: 2400 });
+      if (Math.abs(num(n.height) - nextH) >= 1) {
+        n.height = nextH;
+        indexUpdated++;
+      }
+    }
+  }
+
+  const units = collectUnits(nodes);
+  if (!units.length && !indexUpdated) return { cards: 0, updated: 0 };
+
+  const updated = fitUnitsHeight(units, forceSettings) + indexUpdated;
+  if (!units.length) {
+    await replaceCanvas(app, canvasPath, { nodes, edges: data.edges || [] });
+    return { cards: 0, updated };
+  }
+
+  const hasGroups = nodes.some((n) => n.type === 'group');
+  if (!hasGroups) {
+    /* 纯网格白板（如分类白板、收件箱）：按自适应后的新高度重排，避免卡片增高后压住下一行 */
+    const cardIds = new Set();
+    for (const u of units) for (const n of u.nodes) cardIds.add(n.id);
+    const others = nodes.filter((n) => !cardIds.has(n.id));
+    const perRow = Math.max(forceSettings.maxPerRow || 4, Math.ceil(Math.sqrt(units.length * 2)));
+    const lay = layoutUnits(
+      units.map((u) => ({ item: u, h: u.h, w: u.w })),
+      forceSettings,
+      perRow
+    );
+    const placed = [];
+    for (const s of lay.slots) {
+      const u = s.item;
+      for (let k = 0; k < u.nodes.length; k++) {
+        const n = Object.assign({}, u.nodes[k]);
+        const off = (u.offsets && u.offsets[k]) || { x: 0, y: 0 };
+        n.x = s.x + off.x;
+        n.y = s.y + off.y;
+        placed.push(n);
+      }
+    }
+    await replaceCanvas(app, canvasPath, { nodes: others.concat(placed), edges: data.edges || [] });
+  } else {
+    /* 带分组框的白板：原地更新文字卡高度与对应图卡相对位置，不动分组框布局 */
+    for (const u of units) {
+      if (u.nodes.length >= 2 && u.nodes[0].type === 'file') {
+        const img = u.nodes[0];
+        const t = u.nodes[1];
+        t.y = num(img.y) + num(img.height) + 10;
+      }
+    }
+    await replaceCanvas(app, canvasPath, { nodes, edges: data.edges || [] });
+  }
+
+  return { cards: units.length, updated };
+}
+
+/* =========================================================
+ * 白板二合一左右切换导航（分类白板切换 + 卡片逐张聚焦）
+ * ========================================================= */
+function stepIndex(current, delta, total) {
+  if (!total || total <= 0) return -1;
+  if (current < 0 || current >= total) {
+    return delta >= 0 ? 0 : total - 1;
+  }
+  return (current + delta % total + total) % total;
+}
+
+/** 按人眼阅读顺序排序（先按行分组容差 80px，同行从左到右） */
+function sortUnitsReadingOrder(units) {
+  const list = (units || []).slice();
+  list.sort((a, b) => {
+    const dy = num(a.y) - num(b.y);
+    if (Math.abs(dy) > 80) return dy;
+    return num(a.x) - num(b.x);
+  });
+  return list;
+}
+
+/** 计算卡片单元（图+文）完整包围盒，四周加呼吸留白 pad */
+function computeUnitBbox(unit, pad) {
+  const p = Number.isFinite(pad) ? pad : 80;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of (unit && unit.nodes) || []) {
+    const x = num(n.x);
+    const y = num(n.y);
+    const w = num(n.width);
+    const h = num(n.height);
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x + w > maxX) maxX = x + w;
+    if (y + h > maxY) maxY = y + h;
+  }
+  if (!Number.isFinite(minX)) {
+    minX = num(unit && unit.x);
+    minY = num(unit && unit.y);
+    maxX = minX + num(unit && unit.w);
+    maxY = minY + num(unit && unit.h);
+  }
+  return { minX: minX - p, minY: minY - p, maxX: maxX + p, maxY: maxY + p };
+}
+
+/** 获取可切换的收藏白板列表：{ mainPath, folder, boards: [{ name, path }] } */
+function listNavBoards(app, settings) {
+  const mainPath = normalizePath((settings && settings.targetCanvas) || '');
+  const basePath = app && app.vault && app.vault.adapter && app.vault.adapter.basePath;
+  const folder = splitFolderOf(settings || {}, mainPath, basePath);
+  const names = folder ? sortCategoryNames(listCategoryCanvases(app, folder)) : [];
+  const boards = names.map((name) => ({
+    name,
+    path: normalizePath(`${folder}/${name}.canvas`),
+  }));
+  return { mainPath, folder, boards };
+}
+
+function readLiveCanvasNodes(view) {
+  const canvas = view && view.canvas;
+  if (!canvas) return [];
+  try {
+    if (typeof canvas.getData === 'function') {
+      const d = canvas.getData();
+      if (d && Array.isArray(d.nodes)) return d.nodes;
+    }
+  } catch (e) {
+    /* fallback below */
+  }
+  const out = [];
+  try {
+    if (canvas.nodes && typeof canvas.nodes.values === 'function') {
+      for (const n of canvas.nodes.values()) {
+        const raw = typeof n.getData === 'function' ? n.getData() : n.unknownData || n;
+        if (raw && raw.type) {
+          out.push({
+            id: raw.id || n.id,
+            type: raw.type,
+            text: raw.text !== undefined ? raw.text : n.text,
+            file: raw.file || (n.file && n.file.path) || '',
+            x: num(n.x !== undefined ? n.x : raw.x),
+            y: num(n.y !== undefined ? n.y : raw.y),
+            width: num(n.width !== undefined ? n.width : raw.width),
+            height: num(n.height !== undefined ? n.height : raw.height),
+            label: raw.label || n.label || '',
+          });
+        }
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return out;
 }
 
 /* =========================================================
@@ -1673,6 +2253,185 @@ function resolveAiEndpoint(provider, rawBase) {
   if (/\/chat\/completions$/i.test(base)) return base;
   if (/\/v\d+$/i.test(base)) return base + '/chat/completions';
   return base + '/v1/chat/completions';
+}
+
+/** 拼接拉取模型列表端点：保留 /v1、/v4 等版本前缀，去掉 /chat/completions 或 /messages */
+function resolveModelsEndpoint(provider, rawBase) {
+  const p = normalizeAiProvider(provider);
+  const def = AI_PROVIDER_DEFAULTS[p].baseUrl;
+  let base = String(rawBase || def).trim().replace(/\/+$/, '');
+  if (/\/models$/i.test(base)) return base;
+  base = base.replace(/\/chat\/completions$/i, '').replace(/\/messages$/i, '').replace(/\/+$/, '');
+  if (/\/v\d+$/i.test(base)) return base + '/models';
+  return base + '/v1/models';
+}
+
+/** 解析服务端模型列表响应：兼容 OpenAI {data:[{id}]}、Ollama {models:[{name}]} 与数组 */
+function parseModelsResponse(j) {
+  let list = [];
+  if (Array.isArray(j)) list = j;
+  else if (j && Array.isArray(j.data)) list = j.data;
+  else if (j && Array.isArray(j.models)) list = j.models;
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const id =
+      typeof item === 'string'
+        ? item.trim()
+        : String((item && (item.id || item.name || item.model)) || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function inferEndpointName(baseUrl, provider, fallbackIndex) {
+  try {
+    const u = new URL(String(baseUrl || '').trim());
+    return u.host || (provider === 'anthropic' ? 'Anthropic' : `端点 ${fallbackIndex || 1}`);
+  } catch (e) {
+    return provider === 'anthropic' ? 'Anthropic' : `端点 ${fallbackIndex || 1}`;
+  }
+}
+
+function normalizeAiEndpointItem(raw, idx) {
+  const provider = normalizeAiProvider(raw && raw.provider);
+  const def = AI_PROVIDER_DEFAULTS[provider];
+  const baseUrl = String((raw && raw.baseUrl) || def.baseUrl).trim() || def.baseUrl;
+  const model = String((raw && raw.model) || def.model).trim() || def.model;
+  const models = Array.isArray(raw && raw.models)
+    ? Array.from(new Set(raw.models.map((m) => String(m || '').trim()).filter(Boolean)))
+    : [];
+  return {
+    id: String((raw && raw.id) || `ep_${uid().slice(0, 8)}`),
+    name: String((raw && raw.name) || '').trim() || inferEndpointName(baseUrl, provider, (idx || 0) + 1),
+    provider,
+    baseUrl,
+    apiKey: String((raw && raw.apiKey) || '').trim(),
+    model,
+    models,
+  };
+}
+
+/** 确保 settings.aiEndpoints 至少包含当前配置，并与顶层 ai* 字段保持同步 */
+function ensureAiEndpoints(settings) {
+  if (!settings) return null;
+  let list = Array.isArray(settings.aiEndpoints)
+    ? settings.aiEndpoints.filter((x) => x && typeof x === 'object').map((x, i) => normalizeAiEndpointItem(x, i))
+    : [];
+  if (!list.length) {
+    const provider = normalizeAiProvider(settings.aiProvider);
+    const def = AI_PROVIDER_DEFAULTS[provider];
+    const baseUrl = String(settings.aiBaseUrl || def.baseUrl).trim() || def.baseUrl;
+    const ep = normalizeAiEndpointItem(
+      {
+        id: 'ep_default',
+        name: inferEndpointName(baseUrl, provider, 1),
+        provider,
+        baseUrl,
+        apiKey: settings.aiApiKey || '',
+        model: settings.aiModel || def.model,
+        models: [],
+      },
+      0
+    );
+    list = [ep];
+  }
+  settings.aiEndpoints = list;
+  let active = list.find((e) => e.id === settings.activeAiEndpointId) || list[0];
+  settings.activeAiEndpointId = active.id;
+  return active;
+}
+
+function applyActiveAiEndpoint(settings, ep) {
+  if (!settings || !ep) return;
+  settings.activeAiEndpointId = ep.id;
+  settings.aiProvider = normalizeAiProvider(ep.provider);
+  settings.aiBaseUrl = ep.baseUrl;
+  settings.aiApiKey = ep.apiKey;
+  settings.aiModel = ep.model;
+}
+
+function syncActiveAiEndpointFromTop(settings) {
+  const active = ensureAiEndpoints(settings);
+  if (!active) return null;
+  active.provider = normalizeAiProvider(settings.aiProvider);
+  active.baseUrl = String(settings.aiBaseUrl || AI_PROVIDER_DEFAULTS[active.provider].baseUrl).trim();
+  active.apiKey = String(settings.aiApiKey || '').trim();
+  active.model = String(settings.aiModel || AI_PROVIDER_DEFAULTS[active.provider].model).trim();
+  return active;
+}
+
+async function fetchAiModels(cfg, reqFn) {
+  const provider = normalizeAiProvider((cfg && (cfg.provider || cfg.aiProvider)) || 'openai');
+  const rawBase = (cfg && (cfg.baseUrl !== undefined ? cfg.baseUrl : cfg.aiBaseUrl)) || '';
+  const key = String((cfg && (cfg.apiKey !== undefined ? cfg.apiKey : cfg.aiApiKey)) || '').trim();
+  const url = resolveModelsEndpoint(provider, rawBase);
+  const doReq = reqFn || requestUrl;
+
+  const headers = {};
+  if (provider === 'anthropic') {
+    if (key) headers['x-api-key'] = key;
+    headers['anthropic-version'] = '2023-06-01';
+  } else if (key) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+
+  const started = Date.now();
+  const res = await doReq({
+    url,
+    method: 'GET',
+    headers,
+    throw: false,
+  });
+  const latencyMs = Math.max(0, Date.now() - started);
+
+  let j = null;
+  try {
+    j = res.json;
+  } catch (e) {
+    j = null;
+  }
+  if (!j && res && typeof res.text === 'string' && res.text.trim()) {
+    try {
+      j = JSON.parse(res.text);
+    } catch (e) {
+      j = null;
+    }
+  }
+  if (res.status >= 400) {
+    const msg = extractAiError(j, res);
+    throw new Error(`拉取模型失败 HTTP ${res.status}${msg ? '：' + msg : ''}`);
+  }
+  const models = parseModelsResponse(j);
+  return { ok: true, models, url, latencyMs };
+}
+
+async function testAiEndpoint(cfg, reqFn) {
+  const provider = normalizeAiProvider((cfg && (cfg.provider || cfg.aiProvider)) || 'openai');
+  const def = AI_PROVIDER_DEFAULTS[provider];
+  const baseUrl = (cfg && (cfg.baseUrl !== undefined ? cfg.baseUrl : cfg.aiBaseUrl)) || def.baseUrl;
+  const apiKey = (cfg && (cfg.apiKey !== undefined ? cfg.apiKey : cfg.aiApiKey)) || '';
+  const model = String((cfg && (cfg.model !== undefined ? cfg.model : cfg.aiModel)) || def.model).trim() || def.model;
+  const url = resolveAiEndpoint(provider, baseUrl);
+  const started = Date.now();
+  /* 256 tokens 兼容带思考过程（reasoning_content）的模型，避免 32 tokens 全耗在思考里导致正文为空 */
+  const out = await aiCall(
+    { aiProvider: provider, aiBaseUrl: baseUrl, aiApiKey: apiKey, aiModel: model },
+    '只输出 {"ok":true}',
+    'ping',
+    256,
+    reqFn
+  );
+  const latencyMs = Math.max(0, Date.now() - started);
+  return {
+    ok: true,
+    latencyMs,
+    url,
+    model,
+    preview: String(out || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+  };
 }
 
 function extractAiError(j, res) {
@@ -1761,14 +2520,20 @@ async function aiCall(settings, system, user, maxTokens, reqFn) {
   }
 
   const choice = j && Array.isArray(j.choices) && j.choices[0];
-  const content = choice && choice.message ? choice.message.content : '';
+  const msgObj = choice && choice.message ? choice.message : {};
+  const content = msgObj.content;
   if (Array.isArray(content)) {
     return content
       .filter((b) => b && (b.type === 'text' || typeof b.text === 'string'))
       .map((b) => b.text || '')
       .join('');
   }
-  return String(content || '');
+  const text = String(content || '');
+  if (text.trim()) return text;
+  if (typeof msgObj.reasoning_content === 'string' && msgObj.reasoning_content.trim()) {
+    return msgObj.reasoning_content;
+  }
+  return text;
 }
 
 /** 从卡片正文提取给 AI 的摘要行（标题 + 作者/平台 + #话题标签，不含链接） */
@@ -1999,6 +2764,40 @@ class LocalBridge {
     if (path === '/ping') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ app: APP_TAG, version: '2.0.0', token: this.token }));
+      return;
+    }
+
+    if (path === '/synced' && req.method === 'GET') {
+      const token = req.headers['x-sfb-token'];
+      if (this.token && token !== this.token) {
+        res.writeHead(401, { 'Content-Type': 'text/plain' });
+        res.end('bad token');
+        return;
+      }
+      let plat = '';
+      const qIdx = String(req.url || '').indexOf('?');
+      if (qIdx !== -1) {
+        const q = String(req.url).slice(qIdx + 1);
+        for (const kv of q.split('&')) {
+          const [k, v] = kv.split('=');
+          if (k === 'platform') {
+            try {
+              plat = decodeURIComponent(v || '').trim();
+            } catch (e) {
+              plat = String(v || '').trim();
+            }
+            break;
+          }
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (plat) {
+        res.end(JSON.stringify({ ok: true, platform: plat, ids: this.plugin.getSyncedIds(plat) }));
+      } else {
+        const synced = {};
+        for (const k of PLATFORM_KEYS) synced[k] = this.plugin.getSyncedIds(k);
+        res.end(JSON.stringify({ ok: true, synced }));
+      }
       return;
     }
 
@@ -2245,6 +3044,70 @@ class VccSettingTab extends PluginSettingTab {
       })
     );
 
+    /* ---- 双轨输出（白板 / Markdown 资料库，可自由勾选） ---- */
+    containerEl.createEl('h3', { text: T('输出方式与 Markdown 资料库', 'Output & Markdown archive') });
+    containerEl.createEl('p', {
+      cls: 'setting-item-description',
+      text: T(
+        '收藏量较大时，可以把两者同时勾上（双轨制：Markdown 负责全量检索与卡片墙，Canvas 留给视觉排版），也可以只勾 Markdown 资料库避免单块白板过大。封面图自动共用同一份本地图片。',
+        'For large collections you can enable both (Markdown for searchable gallery + Canvas for visual layout), or Markdown only. Covers are shared locally.'
+      ),
+    });
+
+    new Setting(containerEl)
+      .setName(T('写入白板（Canvas）', 'Write to Canvas board'))
+      .setDesc(T('开启后将新收藏追加到「默认写入白板」。关闭后只写下方开启的 Markdown 资料库。', 'Append new items to the default Canvas board. Turn off to archive to Markdown only.'))
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.writeToCanvas !== false).onChange(async (v) => {
+          this.plugin.settings.writeToCanvas = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('写入 Markdown 资料库', 'Write Markdown archive'))
+      .setDesc(T('开启后每条收藏自动保存为一张带 YAML 属性与本地封面的 .md 笔记，支持上千条流畅检索。', 'Save each collected item as a Markdown note with YAML frontmatter and local cover.'))
+      .addToggle((t) =>
+        t.setValue(!!this.plugin.settings.mdArchiveEnabled).onChange(async (v) => {
+          this.plugin.settings.mdArchiveEnabled = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('Markdown 资料库目录', 'Markdown archive folder'))
+      .setDesc(T('相对 vault 的文件夹，默认「收藏资料库」。', 'Vault-relative folder, default "收藏资料库".'))
+      .addText((t) =>
+        t.setValue(this.plugin.settings.mdArchiveFolder || '收藏资料库').onChange(async (v) => {
+          const basePath =
+            this.plugin.app && this.plugin.app.vault && this.plugin.app.vault.adapter
+              ? this.plugin.app.vault.adapter.basePath
+              : '';
+          this.plugin.settings.mdArchiveFolder = toVaultPath(v, basePath) || '收藏资料库';
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('按平台分子文件夹存放', 'Group notes into platform subfolders'))
+      .setDesc(T('开启后按「B站 / 小红书 / 抖音 / 推特」自动归入子目录。', 'Place notes under per-platform subfolders.'))
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.mdArchiveByPlatform !== false).onChange(async (v) => {
+          this.plugin.settings.mdArchiveByPlatform = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('自动生成 Bases 卡片墙视图（.base）', 'Generate Obsidian Bases gallery (.base)'))
+      .setDesc(T('在资料库目录下自动生成「收藏总览.base」，点开即是以封面卡片墙展示的全平台可筛选视图（需 Obsidian 1.9+）。', 'Automatically creates "收藏总览.base" with card-gallery views per platform.'))
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.mdArchiveBase !== false).onChange(async (v) => {
+          this.plugin.settings.mdArchiveBase = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
     /* 主题、分类方式、关键词规则已移除：统一由 Skill 排版处理 */
 
     /* 分类类型改为独立标签页，主设置页不再调用 */
@@ -2253,24 +3116,94 @@ class VccSettingTab extends PluginSettingTab {
 
     /* ---- AI 整理 ---- */
     containerEl.createEl('h3', { text: T('AI 整理', 'AI organize') });
-    const aiProvider = normalizeAiProvider(this.plugin.settings.aiProvider);
+    const activeEp = ensureAiEndpoints(this.plugin.settings);
+    const aiProvider = normalizeAiProvider(activeEp.provider);
     const aiDef = AI_PROVIDER_DEFAULTS[aiProvider];
     containerEl.createEl('p', {
       cls: 'setting-item-description',
       text: T(
-        '让 AI 按话题给「默认写入白板」上的卡片分类：默认读取已有分类组（含已有分类白板与主白板分组框），发现新话题时自动补充进分类组，把卡片搬进对应分类白板并把封面图移进同名文件夹。' +
-          '每张卡片的标题、作者和话题标签会发送到下面配置的接口，按用量计费。整理前会在白板旁边存一份「.ai-backup.json」备份。',
-        'Let AI sort cards on the default board by topic: it reads existing category groups (including existing category boards and group frames), adds new topics automatically, moves cards into per-topic boards and moves covers into matching folders. ' +
-          'Each card\'s title, author and tags are sent to the API below. A ".ai-backup.json" backup is saved first.'
+        '让 AI 按话题给「默认写入白板」或 Markdown 资料库分类：支持保存多套 API 端点随时切换、测试响应与从服务端拉取模型列表。' +
+          '每张卡片只发送标题、作者和话题标签，不发图片和链接。整理白板前会自动备份「.ai-backup.json」。',
+        'Let AI sort cards on the default board or Markdown archive by topic: save multiple API endpoints, test responses, and fetch available models from the server. ' +
+          'Only title, author and tags are sent. A ".ai-backup.json" backup is saved before editing a board.'
       ),
     });
+
+    new Setting(containerEl)
+      .setName(T('已保存的 API 端点', 'Saved API endpoints'))
+      .setDesc(
+        T(
+          '可保存多套接口配置（如本机/局域网模型、DeepSeek、OpenAI、中转网关等），随时下拉切换。',
+          'Save multiple endpoint profiles and switch between them anytime.'
+        )
+      )
+      .addDropdown((d) => {
+        for (const ep of this.plugin.settings.aiEndpoints) {
+          d.addOption(ep.id, `${ep.name}（${ep.model || '未选模型'}）`);
+        }
+        d.setValue(activeEp.id).onChange(async (id) => {
+          const picked = this.plugin.settings.aiEndpoints.find((e) => e.id === id);
+          if (!picked) return;
+          applyActiveAiEndpoint(this.plugin.settings, picked);
+          await this.plugin.saveSettings();
+          this.display();
+        });
+      })
+      .addButton((b) =>
+        b.setButtonText(T('新建端点', 'New')).onClick(async () => {
+          const nextNum = this.plugin.settings.aiEndpoints.length + 1;
+          const fresh = normalizeAiEndpointItem(
+            {
+              id: `ep_${uid().slice(0, 8)}`,
+              name: T(`自定义端点 ${nextNum}`, `Endpoint ${nextNum}`),
+              provider: 'openai',
+              baseUrl: AI_PROVIDER_DEFAULTS.openai.baseUrl,
+              apiKey: '',
+              model: AI_PROVIDER_DEFAULTS.openai.model,
+              models: [],
+            },
+            nextNum - 1
+          );
+          this.plugin.settings.aiEndpoints.push(fresh);
+          applyActiveAiEndpoint(this.plugin.settings, fresh);
+          await this.plugin.saveSettings();
+          this.display();
+        })
+      )
+      .addButton((b) =>
+        b
+          .setButtonText(T('删除', 'Delete'))
+          .setDisabled(this.plugin.settings.aiEndpoints.length <= 1)
+          .onClick(async () => {
+            if (this.plugin.settings.aiEndpoints.length <= 1) return;
+            const remain = this.plugin.settings.aiEndpoints.filter((e) => e.id !== activeEp.id);
+            this.plugin.settings.aiEndpoints = remain;
+            applyActiveAiEndpoint(this.plugin.settings, remain[0]);
+            await this.plugin.saveSettings();
+            new Notice(T(`已删除端点「${activeEp.name}」`, `Deleted endpoint "${activeEp.name}"`));
+            this.display();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(T('端点名称', 'Endpoint name'))
+      .setDesc(T('方便识别这套配置的别名，例如：本地网关、DeepSeek、Ollama。', 'Display label for this endpoint, e.g. Local Gateway, DeepSeek, Ollama.'))
+      .addText((t) =>
+        t
+          .setPlaceholder(T('例如：本地网关', 'e.g. Local Gateway'))
+          .setValue(activeEp.name || '')
+          .onChange(async (v) => {
+            activeEp.name = v.trim() || inferEndpointName(activeEp.baseUrl, activeEp.provider, 1);
+            await this.plugin.saveSettings();
+          })
+      );
 
     new Setting(containerEl)
       .setName(T('接口格式', 'API format'))
       .setDesc(
         T(
-          '支持 OpenAI 兼容协议（OpenAI / DeepSeek / OpenRouter / 硅基流动 / OneAPI 中转 / Ollama 本地模型等）与 Anthropic 原生协议。',
-          'Supports OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, proxies, Ollama, etc.) and native Anthropic API.'
+          '支持 OpenAI 兼容协议（OpenAI / Magpie / DeepSeek / OpenRouter / Ollama 等）与 Anthropic 原生协议。',
+          'Supports OpenAI-compatible APIs (OpenAI, Magpie, DeepSeek, OpenRouter, Ollama, etc.) and native Anthropic API.'
         )
       )
       .addDropdown((d) =>
@@ -2279,15 +3212,16 @@ class VccSettingTab extends PluginSettingTab {
           .addOption('anthropic', T('Anthropic（/v1/messages）', 'Anthropic (/v1/messages)'))
           .setValue(aiProvider)
           .onChange(async (v) => {
-            const prev = normalizeAiProvider(this.plugin.settings.aiProvider);
+            const prev = normalizeAiProvider(activeEp.provider);
             const next = normalizeAiProvider(v);
-            this.plugin.settings.aiProvider = next;
-            if (!this.plugin.settings.aiBaseUrl || this.plugin.settings.aiBaseUrl === AI_PROVIDER_DEFAULTS[prev].baseUrl) {
-              this.plugin.settings.aiBaseUrl = AI_PROVIDER_DEFAULTS[next].baseUrl;
+            activeEp.provider = next;
+            if (!activeEp.baseUrl || activeEp.baseUrl === AI_PROVIDER_DEFAULTS[prev].baseUrl) {
+              activeEp.baseUrl = AI_PROVIDER_DEFAULTS[next].baseUrl;
             }
-            if (!this.plugin.settings.aiModel || this.plugin.settings.aiModel === AI_PROVIDER_DEFAULTS[prev].model) {
-              this.plugin.settings.aiModel = AI_PROVIDER_DEFAULTS[next].model;
+            if (!activeEp.model || activeEp.model === AI_PROVIDER_DEFAULTS[prev].model) {
+              activeEp.model = AI_PROVIDER_DEFAULTS[next].model;
             }
+            applyActiveAiEndpoint(this.plugin.settings, activeEp);
             await this.plugin.saveSettings();
             this.display();
           })
@@ -2304,9 +3238,10 @@ class VccSettingTab extends PluginSettingTab {
       .addText((t) => {
         t.inputEl.type = 'password';
         t.setPlaceholder(aiDef.keyPlaceholder)
-          .setValue(this.plugin.settings.aiApiKey || '')
+          .setValue(activeEp.apiKey || '')
           .onChange(async (v) => {
-            this.plugin.settings.aiApiKey = v.trim();
+            activeEp.apiKey = v.trim();
+            applyActiveAiEndpoint(this.plugin.settings, activeEp);
             await this.plugin.saveSettings();
           });
       });
@@ -2315,34 +3250,88 @@ class VccSettingTab extends PluginSettingTab {
       .setName(T('接口地址', 'API endpoint'))
       .setDesc(
         aiProvider === 'openai'
-          ? T('填基础地址即可（如 https://api.openai.com/v1、https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1），会自动补全 /chat/completions。', 'Base URL (e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1); /chat/completions is appended automatically.')
-          : T('一般不用改。走中转或代理时填它的地址（自动补全 /v1/messages）。', 'Usually unchanged. Set this when using a relay or proxy (/v1/messages is appended automatically).')
+          ? T('填基础地址即可（如 http://127.0.0.1:11434/v1、https://api.deepseek.com/v1），会自动补全 /v1/chat/completions 与 /v1/models。', 'Base URL (e.g. http://127.0.0.1:11434/v1 or https://api.openai.com/v1); /v1/chat/completions and /v1/models are resolved automatically.')
+          : T('一般不用改。走中转或代理时填它的地址（自动补全 /v1/messages 与 /v1/models）。', 'Usually unchanged. Set this when using a relay or proxy (/v1/messages and /v1/models are resolved automatically).')
       )
       .addText((t) =>
         t
           .setPlaceholder(aiDef.baseUrl)
-          .setValue(this.plugin.settings.aiBaseUrl || '')
+          .setValue(activeEp.baseUrl || '')
           .onChange(async (v) => {
-            this.plugin.settings.aiBaseUrl = v.trim() || aiDef.baseUrl;
+            activeEp.baseUrl = v.trim() || aiDef.baseUrl;
+            applyActiveAiEndpoint(this.plugin.settings, activeEp);
             await this.plugin.saveSettings();
           })
       );
 
-    new Setting(containerEl)
+    const modelSetting = new Setting(containerEl)
       .setName(T('模型', 'Model'))
       .setDesc(
-        aiProvider === 'openai'
-          ? T('填该接口支持的模型名，例如 gpt-4o-mini、deepseek-chat、qwen-plus 等。', 'Model ID supported by your endpoint, e.g. gpt-4o-mini, deepseek-chat, qwen-plus.')
-          : T('填 Anthropic 模型名，例如 claude-sonnet-4-5、claude-haiku-4-5。', 'Anthropic model ID, e.g. claude-sonnet-4-5, claude-haiku-4-5.')
-      )
+        activeEp.models && activeEp.models.length
+          ? T(
+              `已从服务端缓存 ${activeEp.models.length} 个模型，可在下拉框直接选择或在右侧手动输入。`,
+              `${activeEp.models.length} models fetched from server; pick from the dropdown or type manually.`
+            )
+          : T(
+              '点右侧「拉取模型」自动从服务端 /v1/models 获取支持的模型列表，也可直接手动填写模型名。',
+              'Click "Fetch models" to load available models from /v1/models, or type a model ID manually.'
+            )
+      );
+
+    if (activeEp.models && activeEp.models.length) {
+      modelSetting.addDropdown((d) => {
+        const opts = activeEp.models.slice();
+        if (activeEp.model && opts.indexOf(activeEp.model) < 0) opts.unshift(activeEp.model);
+        for (const m of opts) d.addOption(m, m);
+        d.setValue(activeEp.model || opts[0]).onChange(async (v) => {
+          activeEp.model = v;
+          applyActiveAiEndpoint(this.plugin.settings, activeEp);
+          await this.plugin.saveSettings();
+          this.display();
+        });
+      });
+    }
+
+    modelSetting
       .addText((t) =>
         t
           .setPlaceholder(aiDef.model)
-          .setValue(this.plugin.settings.aiModel || '')
+          .setValue(activeEp.model || '')
           .onChange(async (v) => {
-            this.plugin.settings.aiModel = v.trim() || aiDef.model;
+            activeEp.model = v.trim() || aiDef.model;
+            applyActiveAiEndpoint(this.plugin.settings, activeEp);
             await this.plugin.saveSettings();
           })
+      )
+      .addButton((b) =>
+        b.setButtonText(T('拉取模型', 'Fetch models')).onClick(async () => {
+          b.setButtonText(T('拉取中…', 'Fetching…')).setDisabled(true);
+          try {
+            const r = await fetchAiModels(activeEp);
+            if (!r.models.length) {
+              new Notice(T(`服务端未返回可用模型列表（${r.url}）`, `No models returned (${r.url})`), 6000);
+            } else {
+              activeEp.models = r.models;
+              if (!activeEp.model || r.models.indexOf(activeEp.model) < 0) {
+                activeEp.model = r.models[0];
+              }
+              applyActiveAiEndpoint(this.plugin.settings, activeEp);
+              await this.plugin.saveSettings();
+              new Notice(
+                T(
+                  `已拉取 ${r.models.length} 个模型（${r.latencyMs}ms），当前选中：${activeEp.model}`,
+                  `Fetched ${r.models.length} models (${r.latencyMs}ms). Active: ${activeEp.model}`
+                ),
+                6000
+              );
+              this.display();
+            }
+          } catch (e) {
+            new Notice(T(`${(e && e.message) || e}`, `${(e && e.message) || e}`), 10000);
+          } finally {
+            b.setButtonText(T('拉取模型', 'Fetch models')).setDisabled(false);
+          }
+        })
       );
 
     new Setting(containerEl)
@@ -2418,18 +3407,52 @@ class VccSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName(T('测试接口 / 开始 AI 整理', 'Test API / Organize with AI'))
-      .setDesc(T('整理「默认写入白板」。也可以在命令面板里搜「AI 整理默认白板」。', 'Organizes the default board. Also available from the command palette.'))
+      .setName(T('收件箱满额自动触发 AI 整理', 'Auto-run AI organize when inbox reaches threshold'))
+      .setDesc(
+        T(
+          '开启后，每次写入「默认写入白板」发现白板卡片数达到下方阈值时，自动运行一次 AI 整理（配合上方「每个分类单独一块白板」，默认白板不会越积越大）。',
+          'When enabled, automatically runs AI organize once the default board reaches the card threshold below.'
+        )
+      )
+      .addToggle((t) =>
+        t.setValue(!!this.plugin.settings.autoAiOrganize).onChange(async (v) => {
+          this.plugin.settings.autoAiOrganize = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('自动整理触发张数', 'Auto AI organize threshold'))
+      .setDesc(T('默认白板里的卡片达到此数量时自动触发 AI 整理（5 ~ 200，默认 30）。', 'Number of cards on the default board that triggers auto AI organize (5-200, default 30).'))
+      .addText((t) =>
+        t.setValue(String(this.plugin.settings.autoAiThreshold || 30)).onChange(async (v) => {
+          const n = Math.floor(Number(v));
+          if (Number.isFinite(n) && n >= 5 && n <= 200) {
+            this.plugin.settings.autoAiThreshold = n;
+            await this.plugin.saveSettings();
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('测试响应 / 开始 AI 整理', 'Test response / Organize with AI'))
+      .setDesc(T('测试当前选中的 API 端点连通性与耗时，或立即整理「默认写入白板 / Markdown 资料库」。', 'Test the active API endpoint response and latency, or start AI organizing now.'))
       .addButton((b) =>
-        b.setButtonText(T('测试连接', 'Test API')).onClick(async () => {
+        b.setButtonText(T('测试响应', 'Test response')).onClick(async () => {
           b.setButtonText(T('测试中…', 'Testing…')).setDisabled(true);
           try {
-            const out = await aiCall(this.plugin.settings, '只输出 {"ok":true}', 'ping', 32);
-            new Notice(T(`接口连接正常（返回：${String(out || '').slice(0, 60)}）`, `API OK (${String(out || '').slice(0, 60)})`), 6000);
+            const r = await testAiEndpoint(activeEp);
+            new Notice(
+              T(
+                `端点「${activeEp.name}」响应正常 · ${r.latencyMs}ms · 模型：${r.model}（返回：${r.preview || '空'}）`,
+                `Endpoint "${activeEp.name}" OK · ${r.latencyMs}ms · ${r.model} (${r.preview || 'empty'})`
+              ),
+              8000
+            );
           } catch (e) {
-            new Notice(T(`接口测试失败：${(e && e.message) || e}`, `API test failed: ${(e && e.message) || e}`), 10000);
+            new Notice(T(`端点「${activeEp.name}」测试失败：${(e && e.message) || e}`, `Endpoint "${activeEp.name}" failed: ${(e && e.message) || e}`), 10000);
           } finally {
-            b.setButtonText(T('测试连接', 'Test API')).setDisabled(false);
+            b.setButtonText(T('测试响应', 'Test response')).setDisabled(false);
           }
         })
       )
@@ -2535,6 +3558,52 @@ class VccSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
     );
+
+    new Setting(containerEl)
+      .setName(T('文字卡片自动适应内容高度', 'Auto-fit card height to text'))
+      .setDesc(
+        T(
+          '默认开启：按每条内容的文字长度与当前卡片宽度自动计算高度，避免长文截断或短文留大白边。关闭则统一使用固定高度。',
+          'On by default: computes each text card height from its content and card width to avoid truncation or excessive whitespace.'
+        )
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.autoCardHeight !== false).onChange(async (v) => {
+          this.plugin.settings.autoCardHeight = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('适配已有白板卡片高度', 'Fit card heights on existing boards'))
+      .setDesc(T('按内容重新计算「默认写入白板」及所有分类白板里卡片的高度，并无重叠重排。', 'Re-fits text card heights on the default board and all category boards without overlap.'))
+      .addButton((b) =>
+        b.setButtonText(T('立即适配全部白板', 'Fit all boards')).onClick(async () => {
+          b.setButtonText(T('适配中…', 'Working…')).setDisabled(true);
+          try {
+            const r = await this.plugin.fitAllBoardsCardHeight();
+            new Notice(r.message, 8000);
+          } finally {
+            b.setButtonText(T('立即适配全部白板', 'Fit all boards')).setDisabled(false);
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(T('显示白板底部左右切换条', 'Show bottom Canvas navigator bar'))
+      .setDesc(
+        T(
+          '在收藏白板底部悬浮二合一胶囊条：左侧左右切换分类白板（Alt+[ / Alt+]），右侧逐张居中聚焦卡片（Alt+← / Alt+→），支持一键折叠收起。',
+          'Shows a compact floating bar at the bottom of collection canvases to switch category boards (Alt+[ / Alt+]) and step through cards (Alt+Left / Alt+Right).'
+        )
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showCanvasNavBar !== false).onChange(async (v) => {
+          this.plugin.settings.showCanvasNavBar = v;
+          await this.plugin.saveSettings();
+          this.plugin.refreshAllCanvasNavBars();
+        })
+      );
 
     new Setting(containerEl).setName(T('每行卡片数', 'Cards per row')).addSlider((s) =>
       s
@@ -3003,12 +4072,112 @@ module.exports = class VideoCardCollector extends Plugin {
     });
 
     this.addCommand({
+      id: 'fit-card-heights',
+      name: '适配当前白板卡片高度',
+      callback: async () => {
+        const active = this.app.workspace.getActiveFile && this.app.workspace.getActiveFile();
+        const target = active && active.extension === 'canvas' ? active.path : this.settings.targetCanvas;
+        if (!target) {
+          new Notice('请先打开一块白板或设置默认写入白板');
+          return;
+        }
+        const r = await fitCanvasCardHeights(this.app, target, this.settings);
+        new Notice(`已适配「${target}」：共 ${r.cards} 张卡片（调整 ${r.updated} 处高度）`, 8000);
+      },
+    });
+
+    this.addCommand({
+      id: 'fit-all-card-heights',
+      name: '适配全部收藏白板卡片高度',
+      callback: async () => {
+        const r = await this.fitAllBoardsCardHeight();
+        new Notice(r.message, 8000);
+      },
+    });
+
+    this.addCommand({
       id: 'import-skill-canvas',
       name: '从 Skill 输出文件导入白板',
       callback: async () => {
         await this.importSkillCanvas();
       },
     });
+
+    this.addCommand({
+      id: 'nav-prev-board',
+      name: '切换到上一块分类白板',
+      callback: () => this.stepCategoryBoard(-1),
+    });
+
+    this.addCommand({
+      id: 'nav-next-board',
+      name: '切换到下一块分类白板',
+      callback: () => this.stepCategoryBoard(1),
+    });
+
+    this.addCommand({
+      id: 'nav-prev-card',
+      name: '聚焦上一张卡片',
+      callback: () => this.stepFocusedCard(-1),
+    });
+
+    this.addCommand({
+      id: 'nav-next-card',
+      name: '聚焦下一张卡片',
+      callback: () => this.stepFocusedCard(1),
+    });
+
+    /* 二合一左右切换悬浮条生命周期与快捷键绑定 */
+    this.cardNavIndex = new Map();
+    if (this.app && this.app.workspace && typeof this.app.workspace.on === 'function') {
+      this.registerEvent(
+        this.app.workspace.on('active-leaf-change', () => {
+          setTimeout(() => this.refreshAllCanvasNavBars(), 120);
+        })
+      );
+      this.registerEvent(
+        this.app.workspace.on('file-open', () => {
+          setTimeout(() => this.refreshAllCanvasNavBars(), 220);
+        })
+      );
+      this.registerEvent(
+        this.app.workspace.on('layout-change', () => {
+          setTimeout(() => this.refreshAllCanvasNavBars(), 220);
+        })
+      );
+      if (typeof this.app.workspace.onLayoutReady === 'function') {
+        this.app.workspace.onLayoutReady(() => {
+          setTimeout(() => this.refreshAllCanvasNavBars(), 400);
+        });
+      }
+    }
+    if (typeof this.registerDomEvent === 'function' && typeof document !== 'undefined') {
+      this.registerDomEvent(document, 'keydown', (ev) => {
+        if (!ev || !ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+        const activeEl = document.activeElement;
+        if (
+          activeEl &&
+          (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
+        ) {
+          return;
+        }
+        const leaf = this.getActiveCanvasLeaf();
+        if (!leaf) return;
+        if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          this.stepFocusedCard(-1, leaf);
+        } else if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          this.stepFocusedCard(1, leaf);
+        } else if (ev.key === '[' || ev.code === 'BracketLeft') {
+          ev.preventDefault();
+          this.stepCategoryBoard(-1, leaf);
+        } else if (ev.key === ']' || ev.code === 'BracketRight') {
+          ev.preventDefault();
+          this.stepCategoryBoard(1, leaf);
+        }
+      });
+    }
 
     this.lastImportMtime = 0;
     this.registerInterval(window.setInterval(() => {
@@ -3039,6 +4208,312 @@ module.exports = class VideoCardCollector extends Plugin {
   onunload() {
     if (this.bridge) this.bridge.stop();
     if (this.writeTimer) clearTimeout(this.writeTimer);
+    this.removeAllCanvasNavBars();
+  }
+
+  getActiveCanvasLeaf() {
+    try {
+      const ws = this.app && this.app.workspace;
+      if (!ws) return null;
+      const active = ws.activeLeaf || (typeof ws.getMostRecentLeaf === 'function' && ws.getMostRecentLeaf());
+      if (active && active.view && typeof active.view.getViewType === 'function' && active.view.getViewType() === 'canvas') {
+        return active;
+      }
+      const leaves = typeof ws.getLeavesOfType === 'function' ? ws.getLeavesOfType('canvas') : [];
+      return leaves[0] || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  removeAllCanvasNavBars() {
+    try {
+      const leaves = (this.app && this.app.workspace && this.app.workspace.getLeavesOfType('canvas')) || [];
+      for (const leaf of leaves) {
+        const root = leaf && leaf.view && leaf.view.containerEl;
+        if (!root) continue;
+        root.querySelectorAll('.sfb-nav-bar').forEach((el) => el.remove());
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  async openBoardInLeaf(leaf, targetPath) {
+    const file = this.app.vault.getAbstractFileByPath(targetPath);
+    if (!file) {
+      new Notice(`找不到白板「${targetPath}」`);
+      return false;
+    }
+    const targetLeaf = leaf || this.getActiveCanvasLeaf() || this.app.workspace.getLeaf(false);
+    if (!targetLeaf || typeof targetLeaf.openFile !== 'function') return false;
+    await targetLeaf.openFile(file);
+    setTimeout(() => this.refreshAllCanvasNavBars(), 260);
+    return true;
+  }
+
+  async stepCategoryBoard(delta, leafArg) {
+    const leaf = leafArg || this.getActiveCanvasLeaf();
+    const { boards } = listNavBoards(this.app, this.settings);
+    if (!boards.length) {
+      new Notice('还没有分类白板，请先运行 AI 整理拆分分类白板');
+      return false;
+    }
+    const curPath = normalizePath((leaf && leaf.view && leaf.view.file && leaf.view.file.path) || '');
+    const curIdx = boards.findIndex((b) => b.path === curPath);
+    const nextIdx = stepIndex(curIdx, delta, boards.length);
+    const picked = boards[nextIdx];
+    if (!picked) return false;
+    return await this.openBoardInLeaf(leaf, picked.path);
+  }
+
+  focusCardAt(leaf, idx) {
+    if (!leaf || !leaf.view || !leaf.view.canvas) return false;
+    const view = leaf.view;
+    const canvas = view.canvas;
+    const filePath = normalizePath((view.file && view.file.path) || '');
+    const nodes = readLiveCanvasNodes(view);
+    const units = sortUnitsReadingOrder(collectUnits(nodes));
+    if (!units.length) {
+      new Notice('当前白板上没有收藏卡片');
+      return false;
+    }
+    const safeIdx = Math.max(0, Math.min(units.length - 1, idx));
+    const unit = units[safeIdx];
+    if (filePath) this.cardNavIndex.set(filePath, safeIdx);
+
+    /* 高亮选中对应文字卡（或图卡）并把镜头平滑居中到整张卡包围盒 */
+    try {
+      const t = unit.nodes[unit.nodes.length - 1];
+      const liveNode = canvas.nodes && t ? canvas.nodes.get(t.id) : null;
+      if (liveNode && typeof canvas.selectOnly === 'function') {
+        canvas.selectOnly(liveNode);
+      }
+      const bbox = computeUnitBbox(unit, 80);
+      if (typeof canvas.zoomToBbox === 'function') {
+        canvas.zoomToBbox(bbox);
+      } else if (typeof canvas.zoomToSelection === 'function') {
+        canvas.zoomToSelection();
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    this.mountCanvasNavBar(leaf);
+    return true;
+  }
+
+  stepFocusedCard(delta, leafArg) {
+    const leaf = leafArg || this.getActiveCanvasLeaf();
+    if (!leaf || !leaf.view || !leaf.view.canvas) return false;
+    const view = leaf.view;
+    const filePath = normalizePath((view.file && view.file.path) || '');
+    const nodes = readLiveCanvasNodes(view);
+    const units = sortUnitsReadingOrder(collectUnits(nodes));
+    if (!units.length) return false;
+    const prev = filePath && this.cardNavIndex.has(filePath) ? this.cardNavIndex.get(filePath) : -1;
+    const next = stepIndex(prev, delta, units.length);
+    return this.focusCardAt(leaf, next);
+  }
+
+  refreshAllCanvasNavBars() {
+    if (this.settings && this.settings.showCanvasNavBar === false) {
+      this.removeAllCanvasNavBars();
+      return;
+    }
+    try {
+      const leaves = (this.app && this.app.workspace && this.app.workspace.getLeavesOfType('canvas')) || [];
+      for (const leaf of leaves) this.mountCanvasNavBar(leaf);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  mountCanvasNavBar(leaf) {
+    if (!leaf || !leaf.view || !leaf.view.containerEl) return;
+    const view = leaf.view;
+    const container = view.contentEl || view.containerEl;
+    const filePath = normalizePath((view.file && view.file.path) || '');
+
+    const { mainPath, boards } = listNavBoards(this.app, this.settings);
+    const nodes = readLiveCanvasNodes(view);
+    const units = sortUnitsReadingOrder(collectUnits(nodes));
+
+    const isMain = !!mainPath && filePath === mainPath;
+    const boardIdx = boards.findIndex((b) => b.path === filePath);
+    const isFavBoard = isMain || boardIdx >= 0 || units.length > 0;
+
+    container.querySelectorAll('.sfb-nav-bar').forEach((el) => el.remove());
+    if (!isFavBoard || this.settings.showCanvasNavBar === false) return;
+
+    const bar = document.createElement('div');
+    bar.className = 'sfb-nav-bar' + (this.settings.navBarCollapsed ? ' is-collapsed' : '');
+    const stopEvt = (ev) => ev.stopPropagation();
+    bar.addEventListener('pointerdown', stopEvt);
+    bar.addEventListener('mousedown', stopEvt);
+    bar.addEventListener('wheel', stopEvt, { passive: true });
+
+    if (this.settings.navBarCollapsed) {
+      const expandBtn = document.createElement('button');
+      expandBtn.className = 'sfb-nav-btn sfb-nav-pill';
+      expandBtn.title = '展开收藏白板左右切换条';
+      expandBtn.textContent = '🎞 切换';
+      expandBtn.addEventListener('click', async () => {
+        this.settings.navBarCollapsed = false;
+        await this.saveSettings();
+        this.refreshAllCanvasNavBars();
+      });
+      bar.appendChild(expandBtn);
+      container.appendChild(bar);
+      return;
+    }
+
+    /* 1) 左侧：分类白板左右切换 */
+    if (boards.length) {
+      const grpBoard = document.createElement('div');
+      grpBoard.className = 'sfb-nav-group';
+
+      if (mainPath) {
+        const homeBtn = document.createElement('button');
+        homeBtn.className = 'sfb-nav-btn';
+        homeBtn.textContent = '⌂';
+        homeBtn.title = `回到主白板（${mainPath}）`;
+        homeBtn.disabled = isMain;
+        homeBtn.addEventListener('click', () => this.openBoardInLeaf(leaf, mainPath));
+        grpBoard.appendChild(homeBtn);
+      }
+
+      const prevBoard = document.createElement('button');
+      prevBoard.className = 'sfb-nav-btn';
+      prevBoard.textContent = '◀';
+      prevBoard.title = '上一块分类白板 (Alt+[)';
+      prevBoard.addEventListener('click', () => this.stepCategoryBoard(-1, leaf));
+      grpBoard.appendChild(prevBoard);
+
+      const sel = document.createElement('select');
+      sel.className = 'sfb-nav-select';
+      sel.title = '下拉切换分类白板';
+      if (isMain || boardIdx < 0) {
+        const o0 = document.createElement('option');
+        o0.value = '';
+        o0.textContent = isMain ? `主白板 · ${boards.length} 个分类` : `选择分类 (${boards.length})`;
+        sel.appendChild(o0);
+      }
+      boards.forEach((b, i) => {
+        const o = document.createElement('option');
+        o.value = b.path;
+        o.textContent = `${b.name} (${i + 1}/${boards.length})`;
+        sel.appendChild(o);
+      });
+      sel.value = boardIdx >= 0 ? boards[boardIdx].path : '';
+      sel.addEventListener('change', () => {
+        if (sel.value) this.openBoardInLeaf(leaf, sel.value);
+      });
+      grpBoard.appendChild(sel);
+
+      const nextBoard = document.createElement('button');
+      nextBoard.className = 'sfb-nav-btn';
+      nextBoard.textContent = '▶';
+      nextBoard.title = '下一块分类白板 (Alt+])';
+      nextBoard.addEventListener('click', () => this.stepCategoryBoard(1, leaf));
+      grpBoard.appendChild(nextBoard);
+
+      bar.appendChild(grpBoard);
+    }
+
+    /* 分隔线 */
+    if (boards.length && units.length) {
+      const sep = document.createElement('span');
+      sep.className = 'sfb-nav-sep';
+      bar.appendChild(sep);
+    }
+
+    /* 2) 右侧：当前白板内卡片逐张左右聚焦 */
+    if (units.length) {
+      const grpCard = document.createElement('div');
+      grpCard.className = 'sfb-nav-group';
+
+      const prevCard = document.createElement('button');
+      prevCard.className = 'sfb-nav-btn';
+      prevCard.textContent = '◀';
+      prevCard.title = '聚焦上一张卡片 (Alt+←)';
+      prevCard.addEventListener('click', () => this.stepFocusedCard(-1, leaf));
+      grpCard.appendChild(prevCard);
+
+      const curCardIdx = filePath && this.cardNavIndex.has(filePath) ? this.cardNavIndex.get(filePath) : -1;
+      const counterBtn = document.createElement('button');
+      counterBtn.className = 'sfb-nav-counter';
+      counterBtn.textContent = `${curCardIdx >= 0 ? curCardIdx + 1 : '—'} / ${units.length}`;
+      counterBtn.title = '点击输入序号直接跳转到指定卡片';
+      counterBtn.addEventListener('click', () => {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = '1';
+        inp.max = String(units.length);
+        inp.value = String(curCardIdx >= 0 ? curCardIdx + 1 : 1);
+        inp.className = 'sfb-nav-jump';
+        let done = false;
+        const commit = (jump) => {
+          if (done) return;
+          done = true;
+          const n = Math.floor(Number(inp.value));
+          if (jump && Number.isFinite(n) && n >= 1 && n <= units.length) {
+            this.focusCardAt(leaf, n - 1);
+          } else {
+            this.mountCanvasNavBar(leaf);
+          }
+        };
+        inp.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') commit(true);
+          else if (e.key === 'Escape') commit(false);
+        });
+        inp.addEventListener('blur', () => commit(false));
+        counterBtn.replaceWith(inp);
+        inp.focus();
+        inp.select();
+      });
+      grpCard.appendChild(counterBtn);
+
+      const nextCard = document.createElement('button');
+      nextCard.className = 'sfb-nav-btn';
+      nextCard.textContent = '▶';
+      nextCard.title = '聚焦下一张卡片 (Alt+→)';
+      nextCard.addEventListener('click', () => this.stepFocusedCard(1, leaf));
+      grpCard.appendChild(nextCard);
+
+      const fitBtn = document.createElement('button');
+      fitBtn.className = 'sfb-nav-btn';
+      fitBtn.textContent = '⤢';
+      fitBtn.title = '缩放以查看整块白板';
+      fitBtn.addEventListener('click', () => {
+        try {
+          if (view.canvas && typeof view.canvas.zoomToFit === 'function') view.canvas.zoomToFit();
+        } catch (e) {
+          /* ignore */
+        }
+      });
+      grpCard.appendChild(fitBtn);
+
+      bar.appendChild(grpCard);
+    }
+
+    /* 3) 最右侧：一键折叠按钮 */
+    const sep2 = document.createElement('span');
+    sep2.className = 'sfb-nav-sep';
+    bar.appendChild(sep2);
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.className = 'sfb-nav-btn';
+    collapseBtn.textContent = '▾';
+    collapseBtn.title = '收起切换条';
+    collapseBtn.addEventListener('click', async () => {
+      this.settings.navBarCollapsed = true;
+      await this.saveSettings();
+      this.refreshAllCanvasNavBars();
+    });
+    bar.appendChild(collapseBtn);
+
+    container.appendChild(bar);
   }
 
 
@@ -3179,6 +4654,9 @@ module.exports = class VideoCardCollector extends Plugin {
     // 卡片正文多了一行「收录 日期」，旧的默认高度 150 会把最后一行裁掉，自动升一次
     const th = Number(this.settings.textHeight);
     if (!Number.isFinite(th) || th === 150) this.settings.textHeight = DEFAULT_SETTINGS.textHeight;
+    if (typeof this.settings.autoCardHeight !== 'boolean') this.settings.autoCardHeight = true;
+    if (typeof this.settings.showCanvasNavBar !== 'boolean') this.settings.showCanvasNavBar = true;
+    if (typeof this.settings.navBarCollapsed !== 'boolean') this.settings.navBarCollapsed = false;
 
     // 白板路径容错：填成绝对路径时自动剥成 vault 相对路径
     const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
@@ -3205,6 +4683,24 @@ module.exports = class VideoCardCollector extends Plugin {
     this.settings.aiProvider = normalizeAiProvider(this.settings.aiProvider);
     if (typeof this.settings.aiAllowNewCategories !== 'boolean') this.settings.aiAllowNewCategories = true;
     if (typeof this.settings.aiSplit !== 'boolean') this.settings.aiSplit = true;
+    if (typeof this.settings.autoAiOrganize !== 'boolean') this.settings.autoAiOrganize = false;
+    const at = Number(this.settings.autoAiThreshold);
+    this.settings.autoAiThreshold =
+      Number.isFinite(at) && at >= 5 ? Math.min(200, Math.floor(at)) : DEFAULT_SETTINGS.autoAiThreshold;
+    if (typeof this.settings.writeToCanvas !== 'boolean') this.settings.writeToCanvas = true;
+    if (typeof this.settings.mdArchiveEnabled !== 'boolean') this.settings.mdArchiveEnabled = false;
+    if (typeof this.settings.mdArchiveByPlatform !== 'boolean') this.settings.mdArchiveByPlatform = true;
+    if (typeof this.settings.mdArchiveBase !== 'boolean') this.settings.mdArchiveBase = true;
+    this.settings.mdArchiveFolder = toVaultPath(this.settings.mdArchiveFolder, basePath) || '收藏资料库';
+
+    /* 初始化/校验已保存的多套 AI API 端点，并同步顶层 ai* 字段 */
+    const hasSavedEps = Array.isArray(data && data.aiEndpoints) && data.aiEndpoints.length > 0;
+    const activeEp = ensureAiEndpoints(this.settings);
+    if (hasSavedEps && activeEp) {
+      applyActiveAiEndpoint(this.settings, activeEp);
+    } else if (activeEp) {
+      syncActiveAiEndpointFromTop(this.settings);
+    }
 
     if (migrated) await this.saveSettings();
   }
@@ -3213,10 +4709,61 @@ module.exports = class VideoCardCollector extends Plugin {
     await this.saveData(this.settings);
   }
 
+  async fitAllBoardsCardHeight() {
+    const targets = [];
+    if (this.settings.targetCanvas && this.app.vault.getAbstractFileByPath(this.settings.targetCanvas)) {
+      targets.push(this.settings.targetCanvas);
+    }
+    const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
+    const folder = splitFolderOf(this.settings, this.settings.targetCanvas || '', basePath);
+    if (folder) {
+      for (const name of listCategoryCanvases(this.app, folder)) {
+        const p = normalizePath(`${folder}/${name}.canvas`);
+        if (targets.indexOf(p) < 0 && this.app.vault.getAbstractFileByPath(p)) targets.push(p);
+      }
+    }
+    if (!targets.length) return { ok: false, boards: 0, cards: 0, updated: 0, message: '未找到可适配的收藏白板' };
+
+    let cards = 0;
+    let updated = 0;
+    for (const p of targets) {
+      try {
+        const r = await fitCanvasCardHeights(this.app, p, this.settings);
+        cards += r.cards;
+        updated += r.updated;
+      } catch (e) {
+        /* 单块失败跳过 */
+      }
+    }
+    return {
+      ok: true,
+      boards: targets.length,
+      cards,
+      updated,
+      message: `已适配 ${targets.length} 块白板、共 ${cards} 张卡片（调整 ${updated} 处高度）`,
+    };
+  }
+
   isSynced(key) {
     const [plat, id] = key.split(':');
     const arr = this.settings.synced[plat];
     return Array.isArray(arr) && arr.indexOf(id) !== -1;
+  }
+
+  /* 合并已写入记录和当前待写入队列，供浏览器扩展做跨平台增量判定 */
+  getSyncedIds(plat) {
+    if (!PLATFORM_KEYS.includes(plat)) return [];
+    const set = new Set();
+    const arr = this.settings && this.settings.synced && this.settings.synced[plat];
+    if (Array.isArray(arr)) {
+      for (const id of arr) if (id) set.add(String(id));
+    }
+    if (this.queue && typeof this.queue.values === 'function') {
+      for (const it of this.queue.values()) {
+        if (it && it.platform === plat && it.id) set.add(String(it.id));
+      }
+    }
+    return Array.from(set);
   }
 
   markSynced(items) {
@@ -3261,6 +4808,31 @@ module.exports = class VideoCardCollector extends Plugin {
           seen[k].add(id);
           merged[k].push(id);
         }
+      }
+    }
+
+    /* 同时扫描 Markdown 资料库目录，避免只开 Markdown 模式时重建记录丢失 */
+    if (this.settings.mdArchiveEnabled) {
+      const mdRoot = normalizePath(this.settings.mdArchiveFolder || '收藏资料库').replace(/\/+$/, '');
+      let mdFiles = [];
+      try {
+        mdFiles = this.app.vault
+          .getFiles()
+          .filter((f) => f.extension === 'md' && (f.path === mdRoot || f.path.startsWith(mdRoot + '/')));
+      } catch (e) {
+        mdFiles = [];
+      }
+      for (const f of mdFiles) {
+        let content;
+        try {
+          content = await this.app.vault.read(f);
+        } catch (e) {
+          continue;
+        }
+        const got = extractIdFromMarkdown(content);
+        if (!got || seen[got.platform].has(got.id)) continue;
+        seen[got.platform].add(got.id);
+        merged[got.platform].push(got.id);
       }
     }
 
@@ -3408,8 +4980,15 @@ module.exports = class VideoCardCollector extends Plugin {
     const fresh = succeededCats.filter((n) => existingAll.indexOf(n) < 0);
     const addedToConfigured = uniqCategoryList([].concat(configuredCats, succeededCats));
 
+    /* 若同时开启了 Markdown 资料库，顺手把对应 .md 归入主题文件夹并写入 category 属性 */
+    let mdSync = { moved: 0, updated: 0 };
+    if (this.settings.mdArchiveEnabled) {
+      const idCatMap = buildIdCategoryMapFromUnits(units, assign);
+      mdSync = await syncMarkdownCategories(this.app, this.settings, idCatMap);
+    }
+
     await this.aiLog(
-      `分类白板 完成 cards=${res.cards} canvases=${res.canvases} created=${res.created} covers=${res.covers} dupes=${res.dupes} reused=${reused} verified=${res.verified} aiFailed=${failedAi} 写入失败=${res.failed.join('、') || '无'} 新分类=${fresh.join('、') || '无'} 目录=${folder}`
+      `分类白板 完成 cards=${res.cards} canvases=${res.canvases} created=${res.created} covers=${res.covers} mdMoved=${mdSync.moved} dupes=${res.dupes} reused=${reused} verified=${res.verified} aiFailed=${failedAi} 写入失败=${res.failed.join('、') || '无'} 新分类=${fresh.join('、') || '无'} 目录=${folder}`
     );
 
     this.settings.aiGroups = mergedGroups;
@@ -3447,18 +5026,148 @@ module.exports = class VideoCardCollector extends Plugin {
         `已把 ${res.cards} 张卡片搬进 ${res.canvases} 块分类白板（目录：${folder}）` +
         (fresh.length ? `，新建分类：${fresh.join('、')}（已加入分类组）` : '') +
         (res.covers ? `，移动了 ${res.covers} 张封面` : '') +
+        (mdSync.moved ? `，同步归档了 ${mdSync.moved} 篇 Markdown 到主题文件夹` : '') +
         (res.dupes ? `；${res.dupes} 张在分类白板里已经有了，没有重复放` : '') +
         (res.failed.length ? `；「${res.failed.join('、')}」没写成功，这些卡片还留在默认白板上` : '') +
         (failedAi ? `；有 ${failedAi} 张未拿到分类结果，已留在默认白板等待重试` : ''),
     };
   }
 
+  /* 纯 Markdown 资料库模式下的 AI 整理：为未分类 .md 自动建主题文件夹并归档 */
+  async aiOrganizeMarkdown() {
+    const mdRoot = normalizePath(this.settings.mdArchiveFolder || '收藏资料库').replace(/\/+$/, '');
+    let files = [];
+    try {
+      files = this.app.vault
+        .getFiles()
+        .filter((f) => f.extension === 'md' && (f.path === mdRoot || f.path.startsWith(mdRoot + '/')));
+    } catch (e) {
+      files = [];
+    }
+
+    const existingCats = [];
+    const todo = [];
+    for (const f of files) {
+      let content;
+      try {
+        content = await this.app.vault.read(f);
+      } catch (e) {
+        continue;
+      }
+      const meta = extractMarkdownCardMeta(content);
+      if (!meta) continue;
+      if (meta.category) {
+        if (meta.category !== AI_OTHER && existingCats.indexOf(meta.category) < 0) existingCats.push(meta.category);
+        continue;
+      }
+      const label = PLATFORM_LABEL[meta.platform] || meta.platform;
+      const tagLine = meta.tags.map((t) => '#' + t).join(' ');
+      todo.push({
+        file: f,
+        meta,
+        title: meta.title || f.path,
+        text: [meta.title || f.path, `${meta.author ? meta.author + ' · ' : ''}${label}`, tagLine].filter(Boolean).join('\n'),
+      });
+    }
+
+    if (!todo.length) {
+      return { ok: true, message: 'Markdown 资料库里没有待分类的新笔记' };
+    }
+
+    const provider = normalizeAiProvider(this.settings.aiProvider);
+    const endpoint = resolveAiEndpoint(provider, this.settings.aiBaseUrl);
+    const needsKey =
+      !this.aiCallOverride &&
+      !String(this.settings.aiApiKey || '').trim() &&
+      !(provider === 'openai' && isLocalEndpoint(endpoint));
+    if (needsKey) {
+      return { ok: false, message: '还没填 API Key，先到设置的「AI 整理」里填上' };
+    }
+
+    const configuredCats = parseCategoryList(this.settings.aiCategories);
+    const conceptCats = uniqCategoryList(extractConceptCategories(this.conceptText));
+    const existingAll = uniqCategoryList([].concat(configuredCats, existingCats, conceptCats));
+
+    const notice = new Notice(`AI 整理：正在给 ${todo.length} 篇 Markdown 笔记分类…`, 0);
+    let r;
+    try {
+      r = await aiClassify(
+        this.settings,
+        todo,
+        this.aiCallOverride,
+        (done, total) => {
+          try {
+            notice.setMessage(`AI 整理：已分类 ${done}/${total}`);
+          } catch (e) {
+            /* ignore */
+          }
+        },
+        {
+          existing: existingAll,
+          allowNew: this.settings.aiAllowNewCategories !== false,
+        }
+      );
+    } finally {
+      try {
+        notice.hide();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+
+    const failedSet = new Set(r.failedIndices || []);
+    const idCatMap = new Map();
+    const usedCats = [];
+    todo.forEach((u, i) => {
+      if (failedSet.has(i)) return;
+      const cat = cleanCategoryName(r.assign[i]);
+      if (!cat) return;
+      idCatMap.set(`${u.meta.platform}:${u.meta.id}`, cat);
+      if (cat !== AI_OTHER && usedCats.indexOf(cat) < 0) usedCats.push(cat);
+    });
+
+    if (!idCatMap.size) {
+      return { ok: false, message: 'AI 没有返回可用的分类结果，请检查模型后重试' };
+    }
+
+    const mdSync = await syncMarkdownCategories(this.app, this.settings, idCatMap);
+    const nextConfigured = uniqCategoryList([].concat(configuredCats, usedCats));
+    const fresh = usedCats.filter((n) => existingAll.indexOf(n) < 0);
+    if (nextConfigured.length && nextConfigured.join(', ') !== configuredCats.join(', ')) {
+      this.settings.aiCategories = nextConfigured.join(', ');
+    }
+    this.settings.aiGroups = uniqCategoryList([].concat(this.settings.aiGroups || [], usedCats));
+    await this.saveSettings();
+
+    return {
+      ok: r.failed === 0,
+      message:
+        `已为 ${idCatMap.size} 篇 Markdown 笔记完成主题分类（移入主题文件夹 ${mdSync.moved} 篇）` +
+        (fresh.length ? `，新建主题：${fresh.join('、')}` : '') +
+        (r.failed ? `；有 ${r.failed} 篇未拿到分类结果，已保留原位` : ''),
+    };
+  }
+
   async aiOrganize(canvasPath) {
-    const path = canvasPath || this.settings.targetCanvas;
-    if (!path) return { ok: false, message: '还没设置默认白板' };
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!file) return { ok: false, message: `找不到白板「${path}」` };
     if (this.aiBusy) return { ok: false, message: 'AI 整理正在进行中，等它结束' };
+    const wantCanvas = this.settings.writeToCanvas !== false;
+    const path = canvasPath || this.settings.targetCanvas;
+    const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+
+    /* 只开了 Markdown 资料库（或未配白板）时，直接对 Markdown 资料库建主题文件夹分类 */
+    if ((!wantCanvas || !file) && this.settings.mdArchiveEnabled) {
+      this.aiBusy = true;
+      try {
+        return await this.aiOrganizeMarkdown();
+      } catch (e) {
+        return { ok: false, message: `AI 整理失败：${(e && e.message) || e}` };
+      } finally {
+        this.aiBusy = false;
+      }
+    }
+
+    if (!path) return { ok: false, message: '还没设置默认白板' };
+    if (!file) return { ok: false, message: `找不到白板「${path}」` };
 
     const provider = normalizeAiProvider(this.settings.aiProvider);
     const endpoint = resolveAiEndpoint(provider, this.settings.aiBaseUrl);
@@ -3547,6 +5256,12 @@ module.exports = class VideoCardCollector extends Plugin {
         };
       }
 
+      let mdSync = { moved: 0, updated: 0 };
+      if (this.settings.mdArchiveEnabled) {
+        const idCatMap = buildIdCategoryMapFromUnits(units, assign);
+        mdSync = await syncMarkdownCategories(this.app, this.settings, idCatMap);
+      }
+
       this.settings.aiGroups = cats.map((c) => c.name);
       const prevConfigured = parseCategoryList(this.settings.aiCategories);
       const nextConfigured = uniqCategoryList([].concat(prevConfigured, usedNames));
@@ -3572,6 +5287,7 @@ module.exports = class VideoCardCollector extends Plugin {
         message:
           `[v${(this.manifest && this.manifest.version) || '?'}] AI 已把 ${res.cards} 张卡片整理成 ${res.groups} 个分组` +
           (res.covers ? `，移动了 ${res.covers} 张封面` : '') +
+          (mdSync.moved ? `，同步归档了 ${mdSync.moved} 篇 Markdown 到主题文件夹` : '') +
           (r.failed ? `；有 ${r.failed} 张没拿到分类结果，放进了「${AI_OTHER}」` : ''),
       };
     } catch (e) {
@@ -3653,11 +5369,101 @@ module.exports = class VideoCardCollector extends Plugin {
       new Notice(`已过滤 ${dropped} 条无效内容（标题无意义，多为误抓的账号卡片）`, 5000);
     }
 
-    if (this.settings.autoWrite && this.settings.targetCanvas && this.queue.size) {
+    const hasOutput =
+      (this.settings.writeToCanvas !== false && !!this.settings.targetCanvas) || !!this.settings.mdArchiveEnabled;
+    if (this.settings.autoWrite && hasOutput && this.queue.size) {
       this.scheduleWrite();
     }
 
     return { accepted: acceptedIds.length, ids: acceptedIds };
+  }
+
+  /**
+   * 写入 Markdown 资料库（含可选的 Obsidian Bases 卡片墙视图）
+   */
+  async writeMarkdownArchive(cards, topic) {
+    const root = normalizePath(this.settings.mdArchiveFolder || '收藏资料库');
+    await ensureFolder(this.app, root);
+
+    let written = 0;
+    for (const card of cards) {
+      const target = markdownNotePath(card, this.settings);
+      await ensureFolder(this.app, target.dir);
+      /* 已存在同路径文件时不覆盖，保护用户后续手写批注 */
+      if (this.app.vault.getAbstractFileByPath(target.path)) continue;
+      const content = buildMarkdownNote(card, topic);
+      await this.app.vault.create(target.path, content);
+      written++;
+    }
+
+    if (this.settings.mdArchiveBase !== false) {
+      const basePath = normalizePath(`${root}/收藏总览.base`);
+      if (!this.app.vault.getAbstractFileByPath(basePath)) {
+        await this.app.vault.create(basePath, buildBasesFile(root));
+      }
+    }
+
+    return written;
+  }
+
+  /**
+   * 方案 3：收件箱满额后自动触发 AI 整理（带防重入与失败冷却）
+   */
+  async maybeAutoAiOrganize(canvasPath) {
+    if (!this.settings.autoAiOrganize) return null;
+    if (this.aiBusy) return null;
+    const now = Date.now();
+    if (this.lastAutoAiFailAt && now - this.lastAutoAiFailAt < 5 * 60 * 1000) return null;
+
+    const threshold = Math.max(5, Math.min(200, Math.floor(Number(this.settings.autoAiThreshold) || 30)));
+    const wantCanvas = this.settings.writeToCanvas !== false;
+
+    if (wantCanvas) {
+      const path = canvasPath || this.settings.targetCanvas;
+      if (!path || !this.app.vault.getAbstractFileByPath(path)) return null;
+      let data;
+      try {
+        data = await readCanvas(this.app, path);
+      } catch (e) {
+        return null;
+      }
+      const units = collectUnits(data.nodes);
+      if (units.length < threshold) return null;
+      const res = await this.aiOrganize(path);
+      if (!res || !res.ok) this.lastAutoAiFailAt = Date.now();
+      else this.lastAutoAiFailAt = 0;
+      if (res && res.message) new Notice(`自动 AI 整理：${res.message}`, 10000);
+      return res;
+    }
+
+    if (this.settings.mdArchiveEnabled) {
+      const mdRoot = normalizePath(this.settings.mdArchiveFolder || '收藏资料库').replace(/\/+$/, '');
+      let files = [];
+      try {
+        files = this.app.vault
+          .getFiles()
+          .filter((f) => f.extension === 'md' && (f.path === mdRoot || f.path.startsWith(mdRoot + '/')));
+      } catch (e) {
+        return null;
+      }
+      let uncat = 0;
+      for (const f of files) {
+        try {
+          const meta = extractMarkdownCardMeta(await this.app.vault.read(f));
+          if (meta && !meta.category) uncat++;
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      if (uncat < threshold) return null;
+      const res = await this.aiOrganize();
+      if (!res || !res.ok) this.lastAutoAiFailAt = Date.now();
+      else this.lastAutoAiFailAt = 0;
+      if (res && res.message) new Notice(`自动 AI 整理：${res.message}`, 10000);
+      return res;
+    }
+
+    return null;
   }
 
   scheduleWrite() {
@@ -3680,23 +5486,32 @@ module.exports = class VideoCardCollector extends Plugin {
   }
 
   /**
-   * 把队列写进白板。返回写入的卡片数。
+   * 把队列写进白板和/或 Markdown 资料库。返回写入的卡片数。
    */
   async flushQueue(opts) {
     if (!this.queue.size) return 0;
 
-    const canvasPath = this.settings.targetCanvas;
-    if (!canvasPath) {
-      if (opts && opts.force) new Notice('还没设置默认白板，请到设置里填一个，或在收集面板里选');
+    const wantCanvas = this.settings.writeToCanvas !== false;
+    const wantMd = !!this.settings.mdArchiveEnabled;
+    if (!wantCanvas && !wantMd) {
+      if (opts && opts.force) new Notice('「写入白板」和「写入 Markdown 资料库」都已关闭，请至少开启一项');
       return 0;
     }
 
-    if (!this.app.vault.getAbstractFileByPath(canvasPath)) {
-      new Notice(
-        `找不到白板「${canvasPath}」。\n设置里要填相对于 vault 的路径，例如：卡片/我的收藏.canvas`,
-        12000
-      );
-      return 0;
+    const canvasPath = this.settings.targetCanvas;
+    if (wantCanvas) {
+      if (!canvasPath) {
+        if (opts && opts.force) new Notice('还没设置默认白板，请到设置里填一个，或在收集面板里选');
+        return 0;
+      }
+
+      if (!this.app.vault.getAbstractFileByPath(canvasPath)) {
+        new Notice(
+          `找不到白板「${canvasPath}」。\n设置里要填相对于 vault 的路径，例如：卡片/我的收藏.canvas`,
+          12000
+        );
+        return 0;
+      }
     }
 
     const topic =
@@ -3727,21 +5542,35 @@ module.exports = class VideoCardCollector extends Plugin {
     const rules = [];
     const autoClassify = false;
 
-    try {
-      const existing = await readCanvas(this.app, canvasPath);
-      if (autoClassify) {
-        const built = buildClassifiedNodes(existing.nodes, done, this.settings, rules);
-        await replaceCanvas(this.app, canvasPath, { nodes: built.nodes, edges: existing.edges });
-      } else {
-        const nodes = buildNodes(existing.nodes, done, this.settings, topic);
-        await appendNodes(this.app, canvasPath, nodes);
+    if (wantCanvas) {
+      try {
+        const existing = await readCanvas(this.app, canvasPath);
+        if (autoClassify) {
+          const built = buildClassifiedNodes(existing.nodes, done, this.settings, rules);
+          await replaceCanvas(this.app, canvasPath, { nodes: built.nodes, edges: existing.edges });
+        } else {
+          const nodes = buildNodes(existing.nodes, done, this.settings, topic);
+          await appendNodes(this.app, canvasPath, nodes);
+        }
+      } catch (e) {
+        new Notice(
+          `写入白板失败：${(e && e.message) || e}\n内容还留在队列里，修好后点「写入白板」重试。`,
+          12000
+        );
+        return 0;
       }
-    } catch (e) {
-      new Notice(
-        `写入白板失败：${(e && e.message) || e}\n内容还留在队列里，修好后点「写入白板」重试。`,
-        12000
-      );
-      return 0;
+    }
+
+    if (wantMd) {
+      try {
+        await this.writeMarkdownArchive(done, topic);
+      } catch (e) {
+        new Notice(
+          `写入 Markdown 资料库失败：${(e && e.message) || e}`,
+          12000
+        );
+        if (!wantCanvas) return 0;
+      }
     }
 
     this.markSynced(done);
@@ -3753,6 +5582,11 @@ module.exports = class VideoCardCollector extends Plugin {
         `已写入 ${done.length} 张，队列里还剩 ${restCount} 条。继续往下刷或点「写入白板」分批同步。`,
         8000
       );
+    }
+
+    /* 队列写完后，如勾选了「收件箱满额自动触发 AI 整理」，检查是否达到阈值（支持白板与纯 Markdown 两种模式） */
+    if ((wantCanvas || wantMd) && this.settings.autoAiOrganize && this.queue.size === 0) {
+      await this.maybeAutoAiOrganize(canvasPath);
     }
 
     return done.length;

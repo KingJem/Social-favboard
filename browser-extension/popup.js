@@ -111,7 +111,7 @@ $('clear').addEventListener('click', () => {
  * 只控制当前标签页，其他标签页不受影响。 */
 const AUTO_REASON = {
   end: '到底了，已自动停止',
-  caught: '已接上上次的进度，往下都是旧书签，已自动停止',
+  caught: '已接上上次的进度，往下都是已收过的内容，已自动停止',
   stalled: '滚到底后 2 分钟都没加载出下一页，已停止（可以手动滚一下再开始）',
   limited: '书签接口报错或被限流，已停止，过一会儿再试',
   left: '离开了列表页，已停止',
@@ -128,7 +128,7 @@ function autoSec() {
 }
 
 const AUTO_HINT =
-  '直接滚到列表底部触发下一页，等接口返回后再等设定的秒数。是否到底看接口返回，到底自动停。关掉弹窗也会继续，刷新页面即停止。';
+  '直接滚到列表底部触发下一页，每页间隔为设定秒数。抖音 / 小红书 / B站 / 推特均支持增量模式，连续 2 页全为已收过的内容或到底自动停。关掉弹窗也会继续，刷新页面即停止。';
 
 function freshText(st) {
   return typeof st.fresh === 'number' && st.fresh > 0 ? ` · 新增 ${st.fresh}` : '';
@@ -185,7 +185,7 @@ function renderAuto(st, why) {
       st.reason === 'end'
         ? `到底了 · 本页 ${st.count} 条${freshText(st)}`
         : st.reason === 'caught'
-          ? `已接上进度${freshText(st) || ' · 没有新书签'}`
+          ? `已接上进度${freshText(st) || ' · 没有新内容'}`
           : AUTO_REASON[st.reason];
   } else {
     $('autoState').textContent = st.pageOk ? '未开启' : '不是列表页';

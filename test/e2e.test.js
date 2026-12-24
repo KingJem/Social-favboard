@@ -109,7 +109,7 @@ function loadPluginModule() {
   };
   vm.createContext(sandbox);
   const expose = `
-  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
+  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
   `;
   vm.runInContext(src + expose, sandbox);
   return sandbox.module.exports;
@@ -2325,6 +2325,761 @@ function loadPluginModule() {
       await pOld.loadSettings();
       check('老配置自动识别为 anthropic 不破坏原有设置', pOld.settings.aiProvider === 'anthropic', pOld.settings.aiProvider);
     }
+  }
+
+  console.log('\n[46] 抖音 / 小红书 / B站 增量更新与 /synced 端点');
+  {
+    /* 1) 插件端 GET /synced 端点：鉴权、按平台返回、合并待写入队列 */
+    const pSync = new P(mockApp, { id: 'social-favboard', dir: '.obsidian/plugins/social-favboard' });
+    await pSync.loadSettings();
+    pSync.settings.synced.douyin = ['7001', '7002'];
+    pSync.settings.synced.xhs = ['aaa111111111111111111111'];
+    pSync.settings.synced.bilibili = ['BV1xx411c7mD'];
+    pSync.queue = new Map([
+      ['douyin:7003', { id: '7003', platform: 'douyin' }],
+      ['douyin:7002', { id: '7002', platform: 'douyin' }],
+      ['xhs:bbb222222222222222222222', { id: 'bbb222222222222222222222', platform: 'xhs' }],
+    ]);
+    pSync.bridge = new T.LocalBridge(pSync);
+    await pSync.bridge.start();
+    const sPort = pSync.bridge.port;
+    const sTok = pSync.bridge.token;
+
+    const r401 = await fetch(`http://127.0.0.1:${sPort}/synced?platform=douyin`, { headers: { 'X-SFB-Token': 'wrong' } });
+    check('/synced 错误令牌返回 401', r401.status === 401, r401.status);
+
+    const rDy = await fetch(`http://127.0.0.1:${sPort}/synced?platform=douyin`, { headers: { 'X-SFB-Token': sTok } });
+    const jDy = await rDy.json();
+    check('/synced?platform=douyin 合并已同步和队列且去重',
+      rDy.status === 200 && jDy.ok === true && jDy.ids.length === 3 &&
+      jDy.ids.includes('7001') && jDy.ids.includes('7002') && jDy.ids.includes('7003'),
+      jDy);
+
+    const rAll = await fetch(`http://127.0.0.1:${sPort}/synced`, { headers: { 'X-SFB-Token': sTok } });
+    const jAll = await rAll.json();
+    check('/synced 不传平台返回全部分桶',
+      rAll.status === 200 && jAll.ok === true &&
+      jAll.synced.douyin.length === 3 && jAll.synced.xhs.length === 2 && jAll.synced.bilibili.length === 1,
+      jAll);
+
+    const rBad = await fetch(`http://127.0.0.1:${sPort}/synced?platform=unknown`, { headers: { 'X-SFB-Token': sTok } });
+    check('/synced 未知平台返回空数组', rBad.status === 200 && (await rBad.json()).ids.length === 0);
+
+    /* 2) background.js：在线同步 /synced、清空后刷新缓存、离线降级本地缓存 */
+    const store = {};
+    const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+    let bgListener = null;
+    let online = false;
+    let remoteSynced = ['7001', '7002'];
+    const bgCtx = {
+      console,
+      chrome: {
+        storage: {
+          local: {
+            get: async (q) => {
+              const out = {};
+              if (typeof q === 'string') q = [q];
+              if (Array.isArray(q)) {
+                for (const k of q) if (k in store) out[k] = clone(store[k]);
+              } else {
+                for (const k in q) out[k] = k in store ? clone(store[k]) : q[k];
+              }
+              return out;
+            },
+            set: async (o) => {
+              for (const k in o) store[k] = clone(o[k]);
+            },
+            remove: async (k) => {
+              for (const x of [].concat(k)) delete store[x];
+            },
+          },
+        },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+        runtime: { onMessage: { addListener: (fn) => (bgListener = fn) }, onInstalled: { addListener: () => {} } },
+      },
+      fetch: async (u) => {
+        if (!online) throw new Error('ECONNREFUSED');
+        if (/\/ping$/.test(u)) {
+          return { ok: true, status: 200, json: async () => ({ app: 'social-favboard', token: 'tok-1' }) };
+        }
+        if (/\/synced\?platform=douyin/.test(u)) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, platform: 'douyin', ids: remoteSynced }) };
+        }
+        if (/\/collect$/.test(u)) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, accepted: 1 }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+      Promise, Date, JSON, Map, Set, Array, Object, String, Number, Error, encodeURIComponent,
+    };
+    vm.createContext(bgCtx);
+    vm.runInContext(fs.readFileSync(path.join(BASE, 'browser-extension', 'background.js'), 'utf8'), bgCtx);
+    const bgSend = (msg) =>
+      new Promise((resolve) => {
+        if (bgListener(msg, {}, resolve) !== true) resolve(undefined);
+      });
+
+    /* 离线采集先写入本地已知缓存 + pending */
+    await bgSend({
+      type: 'sfb-items',
+      items: [
+        { id: '7100', platform: 'douyin', title: '离线抖音', url: 'u' },
+        { id: 'xhs001', platform: 'xhs', title: '离线小红书', url: 'u' },
+        { id: 'BV1aaa111111', platform: 'bilibili', title: '离线B站', url: 'u' },
+      ],
+    });
+    const kOff = await bgSend({ type: 'sfb-known', platform: 'douyin' });
+    check('离线时 sfb-known 降级读本地缓存', kOff && kOff.source === 'local' && kOff.ids.includes('7100'), kOff);
+    const kXhs = await bgSend({ type: 'sfb-known', platform: 'xhs' });
+    check('离线时小红书也能读到本地已知 ID', kXhs && kXhs.source === 'local' && kXhs.ids.includes('xhs001'), kXhs);
+    const kBili = await bgSend({ type: 'sfb-known', platform: 'bilibili' });
+    check('离线时 B 站也能读到本地已知 ID', kBili && kBili.source === 'local' && kBili.ids.includes('BV1aaa111111'), kBili);
+
+    /* 连上 Obsidian 后以 /synced 为准并合并未送出的 pending */
+    online = true;
+    const kOn = await bgSend({ type: 'sfb-known', platform: 'douyin' });
+    check('在线时 sfb-known 优先从 Obsidian /synced 拉取并合并待发送',
+      kOn && kOn.source === 'obsidian' && kOn.ids.includes('7001') && kOn.ids.includes('7002') && kOn.ids.includes('7100'),
+      kOn);
+
+    /* 清空暂存 + Obsidian 清空记录后，本地缓存同步清掉旧记录 */
+    await bgSend({ type: 'sfb-clear' });
+    remoteSynced = [];
+    const kCleared = await bgSend({ type: 'sfb-known', platform: 'douyin' });
+    check('Obsidian 清空去重记录后，sfb-known 同步返回空列表', kCleared && kCleared.source === 'obsidian' && kCleared.ids.length === 0, kCleared);
+
+    pSync.bridge.stop();
+
+    /* 3) content.js：抖音增量自动停滚、切换 Tab 重置、has_more=0 到底、报错不误判 */
+    const mkPlatformEnv = (hostname, pathname, initialKnown) => {
+      let onMsg = null;
+      let banners = [];
+      let scrolls = 0;
+      const scroller = {
+        scrollTop: 0,
+        scrollHeight: 2400,
+        clientHeight: 800,
+        scrollTo(o) {
+          this.scrollTop = o.top;
+          scrolls++;
+        },
+        scrollBy(o) {
+          this.scrollTop += o.top;
+          scrolls++;
+        },
+      };
+      const bannerEl = {
+        style: {},
+        addEventListener: () => {},
+        remove: () => {},
+        set textContent(v) {
+          banners.push(v);
+        },
+      };
+      const env = {
+        console,
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+        location: { hostname, pathname, href: `https://${hostname}${pathname}` },
+        innerHeight: 800,
+        getComputedStyle: () => ({ overflowY: 'visible' }),
+        postMessage: () => {},
+        chrome: {
+          runtime: {
+            lastError: null,
+            sendMessage: (m, cb) => {
+              if (m && m.type === 'sfb-known' && cb) cb({ ids: initialKnown || [], source: 'obsidian' });
+              else if (cb) cb({ ok: true });
+            },
+            onMessage: { addListener: (fn) => (onMsg = fn) },
+          },
+          storage: { local: { get: (d, cb) => cb && cb(d) }, onChanged: { addListener: () => {} } },
+        },
+        document: {
+          body: { appendChild: () => {} },
+          scrollingElement: scroller,
+          getElementById: () => bannerEl,
+          createElement: () => bannerEl,
+          querySelectorAll: () => [],
+          addEventListener: () => {},
+        },
+        JSON, Object, Array, String, Number, Math, Date, RegExp, Map, Set, Promise, Error, isNaN, decodeURIComponent,
+      };
+      env.window = env;
+      env.addEventListener = () => {};
+      vm.createContext(env);
+      vm.runInContext(contentSrc, env);
+      const ask = (cmd, sec, incr) => {
+        let r;
+        onMsg({ type: 'sfb-auto', cmd, sec, incr }, {}, (x) => (r = x));
+        return r;
+      };
+      return { env, T: env.__sfbTest, ask, scroller, banners, getScrolls: () => scrolls };
+    };
+
+    /* 抖音 */
+    {
+      const dyOld = ['7101', '7102', '7103', '7104', '7105', '7106'];
+      const dy = mkPlatformEnv('www.douyin.com', '/user/self', dyOld);
+      const FAV_URL = 'https://www.douyin.com/aweme/v1/web/aweme/favorite/?count=18';
+      const COL_URL = 'https://www.douyin.com/aweme/v1/web/aweme/collection/?count=18';
+      check('抖音打开页面即加载历史已知 ID', dy.T.knownIds.size === dyOld.length, dy.T.knownIds.size);
+
+      dy.ask('start', 5, true);
+      /* 第 1 页：2 新 + 2 旧 → 不停 */
+      dy.T.onListPage(FAV_URL, { status_code: 0, has_more: 1, aweme_list: [] }, [
+        { id: '7201' }, { id: '7202' }, { id: '7101' }, { id: '7102' },
+      ]);
+      check('抖音混有新视频的一页不停且统计新增 2 条',
+        dy.ask('status').running === true && dy.T.listPage.oldStreak === 0 && dy.ask('status').fresh === 2,
+        dy.T.listPage);
+
+      /* 第 2 页：全旧 → oldStreak = 1，继续 */
+      dy.T.onListPage(FAV_URL, { status_code: 0, has_more: 1, aweme_list: [] }, [{ id: '7103' }, { id: '7104' }]);
+      check('抖音仅 1 页全旧时继续滚动', dy.ask('status').running === true && dy.T.listPage.oldStreak === 1);
+
+      /* 第 3 页：全旧 → 连续 2 页全旧，自动停 caught */
+      dy.T.onListPage(FAV_URL, { status_code: 0, has_more: 1, aweme_list: [] }, [{ id: '7105' }, { id: '7106' }]);
+      const stCaught = dy.ask('status');
+      check('抖音连续 2 页全旧 → 触发增量停止 caught', stCaught.running === false && stCaught.reason === 'caught' && stCaught.fresh === 2, stCaught);
+
+      /* 关掉增量模式：连续 2 页全旧也不停 */
+      dy.ask('start', 5, false);
+      dy.T.listPage.oldStreak = 0;
+      dy.T.onListPage(FAV_URL, { status_code: 0, has_more: 1, aweme_list: [] }, [{ id: '7101' }, { id: '7102' }]);
+      dy.T.onListPage(FAV_URL, { status_code: 0, has_more: 1, aweme_list: [] }, [{ id: '7103' }, { id: '7104' }]);
+      check('抖音关闭增量模式时连续全旧也不停', dy.ask('status').running === true);
+
+      /* 切到「收藏」Tab：scope 变化自动重置 oldStreak */
+      dy.ask('start', 5, true);
+      dy.T.listPage.oldStreak = 1;
+      dy.T.onListPage(COL_URL, { status_code: 0, has_more: 1, aweme_list: [] }, [{ id: '7105' }]);
+      check('抖音从喜欢切到收藏时重置旧页计数不误停', dy.ask('status').running === true && dy.T.listPage.oldStreak === 1);
+
+      /* 接口报错不误判到底；has_more = 0 立即判定真到底 */
+      dy.T.onListPage(COL_URL, { status_code: 8, has_more: 0, aweme_list: [] }, []);
+      check('抖音接口 status_code 非 0 时不误判到底', dy.ask('status').running === true);
+      dy.T.onListPage(COL_URL, { status_code: 0, has_more: 0, aweme_list: [] }, [{ id: '7203' }]);
+      const stEnd = dy.ask('status');
+      check('抖音 has_more=0 直接判定真到底 end 且计入新增', stEnd.running === false && stEnd.reason === 'end' && stEnd.fresh === 3, stEnd);
+    }
+
+    /* 小红书 */
+    {
+      const xhsOld = ['a001', 'a002', 'a003', 'a004'];
+      const xhs = mkPlatformEnv('www.xiaohongshu.com', '/user/profile/123/collected', xhsOld);
+      const XHS_URL = 'https://edith.xiaohongshu.com/api/sns/web/v2/note/collect/page?num=30';
+      xhs.ask('start', 5, true);
+      xhs.T.onListPage(XHS_URL, { code: 0, success: true, data: { has_more: true, notes: [] } }, [{ id: 'n001' }, { id: 'a001' }]);
+      xhs.T.onListPage(XHS_URL, { code: 0, success: true, data: { has_more: true, notes: [] } }, [{ id: 'a002' }]);
+      xhs.T.onListPage(XHS_URL, { code: 0, success: true, data: { has_more: true, notes: [] } }, [{ id: 'a003' }]);
+      const st = xhs.ask('status');
+      check('小红书连续 2 页全旧触发 caught 且新增 = 1', st.running === false && st.reason === 'caught' && st.fresh === 1, st);
+
+      xhs.ask('start', 5, true);
+      xhs.T.onListPage(XHS_URL, { code: -1, success: false, data: { has_more: false, notes: [] } }, []);
+      check('小红书接口 success=false 不误判到底', xhs.ask('status').running === true);
+      xhs.T.onListPage(XHS_URL, { code: 0, success: true, data: { has_more: false, notes: [] } }, []);
+      check('小红书 has_more=false 立即判定真到底 end', xhs.ask('status').running === false && xhs.ask('status').reason === 'end');
+    }
+
+    /* B站收藏夹：切换 media_id 重置 + 连续 2 页全旧提示/停滚 + has_more=false */
+    {
+      const biliOld = ['BV1old111111', 'BV1old222222', 'BV1old333333'];
+      const bili = mkPlatformEnv('space.bilibili.com', '/12345/favlist', biliOld);
+      const BILI_A = 'https://api.bilibili.com/x/v3/fav/resource/list?media_id=101&pn=1';
+      const BILI_B = 'https://api.bilibili.com/x/v3/fav/resource/list?media_id=202&pn=1';
+      bili.ask('start', 5, true);
+      bili.T.onListPage(BILI_A, { code: 0, data: { has_more: true, medias: [] } }, [{ id: 'BV1old111111' }]);
+      /* 切到收藏夹 B：第一页全旧不应立刻接上收藏夹 A 的 oldStreak=1 */
+      bili.T.onListPage(BILI_B, { code: 0, data: { has_more: true, medias: [] } }, [{ id: 'BV1old222222' }]);
+      check('B站切换收藏夹 media_id 时重置进度不串扰', bili.ask('status').running === true && bili.T.listPage.oldStreak === 1);
+      bili.T.onListPage(BILI_B, { code: 0, data: { has_more: true, medias: [] } }, [{ id: 'BV1old333333' }]);
+      check('B站同一收藏夹连续 2 页全旧触发 caught', bili.ask('status').running === false && bili.ask('status').reason === 'caught');
+      bili.ask('start', 5, true);
+      bili.T.onListPage(BILI_B, { code: 0, data: { has_more: false, medias: [] } }, [{ id: 'BV1new111111' }]);
+      check('B站 has_more=false 立即判定到底 end', bili.ask('status').running === false && bili.ask('status').reason === 'end' && bili.ask('status').fresh === 1);
+    }
+
+    /* 4) 纯 DOM 兜底增量停滚（无接口信号时也能在连续 2 轮全旧后自动停） */
+    {
+      const domOld = ['7301', '7302', '7303', '7304'];
+      const dyDom = mkPlatformEnv('www.douyin.com', '/user/self', domOld);
+      dyDom.ask('start', 5, true);
+      dyDom.T.add({ id: '7301', platform: 'douyin', title: '旧卡1', url: 'u' });
+      dyDom.T.autoStep();
+      check('纯 DOM 兜底第 1 轮全旧继续滚', dyDom.ask('status').running === true && dyDom.T.listPage.domOldStreak === 1);
+      dyDom.T.add({ id: '7302', platform: 'douyin', title: '旧卡2', url: 'u' });
+      dyDom.T.autoStep();
+      check('纯 DOM 兜底连续 2 轮全旧自动停 caught', dyDom.ask('status').running === false && dyDom.ask('status').reason === 'caught');
+    }
+  }
+
+  console.log('\n[47] 可勾选双轨输出（Markdown 资料库 + Bases）与收件箱满额自动 AI 整理');
+  {
+    /* 1) 纯函数：Markdown 笔记、Bases 视图与 frontmatter ID 提取 */
+    const md = T.buildMarkdownNote(
+      {
+        id: 'BV1q6m1zbEKY',
+        platform: 'bilibili',
+        title: 'Winhance 系统精简工具',
+        author: '乐乐宝藏库',
+        url: 'https://www.bilibili.com/video/BV1q6m1zbEKY',
+        duration: 95,
+        tags: ['Windows', '工具'],
+        imagePath: 'video-covers/bilibili-BV1q6m1zbEKY.jpg',
+        at: new Date(2026, 11, 24).getTime(),
+      },
+      { name: '未分类' }
+    );
+    check('Markdown 笔记包含标准 YAML frontmatter 与短链封面',
+      /^---/.test(md) &&
+      md.includes('platform_key: "bilibili"') &&
+      md.includes('cover: "[[bilibili-BV1q6m1zbEKY.jpg]]"') &&
+      md.includes('![[bilibili-BV1q6m1zbEKY.jpg]]') &&
+      md.includes('duration: "1:35"'),
+      md);
+    const extracted = T.extractIdFromMarkdown(md);
+    check('extractIdFromMarkdown 能还原 platform 与 id',
+      extracted && extracted.platform === 'bilibili' && extracted.id === 'BV1q6m1zbEKY',
+      extracted);
+    const baseYaml = T.buildBasesFile('收藏资料库');
+    check('Bases 文件包含卡片墙视图与四平台分视图',
+      baseYaml.includes('file.inFolder("收藏资料库")') &&
+      baseYaml.includes('type: cards') &&
+      baseYaml.includes('image: note.cover') &&
+      baseYaml.includes('platform_key == "bilibili"') &&
+      baseYaml.includes('platform_key == "xhs"'),
+      baseYaml);
+
+    /* 2) 构造独立 mock vault 测试：仅 Markdown / 双轨 / 不覆盖手写笔记 / rebuildSynced / 自动 AI 整理 */
+    const vFiles = new Map();
+    const vFolders = new Set();
+    const mkFileObj = (p) => ({
+      path: p,
+      extension: p.includes('.') ? p.split('.').pop() : '',
+    });
+    const vault47 = {
+      adapter: {
+        basePath: 'C:\\Vault47',
+        exists: async (p) => vFiles.has(p) || vFolders.has(p),
+        remove: async (p) => vFiles.delete(p),
+      },
+      getAbstractFileByPath: (p) => {
+        if (vFiles.has(p)) return mkFileObj(p);
+        if (vFolders.has(p)) return { path: p };
+        return null;
+      },
+      getFiles: () => Array.from(vFiles.keys()).map(mkFileObj),
+      read: async (f) => vFiles.get(f.path),
+      modify: async (f, s) => vFiles.set(f.path, s),
+      create: async (p, s) => {
+        vFiles.set(p, s);
+        return mkFileObj(p);
+      },
+      createBinary: async (p, b) => {
+        vFiles.set(p, b);
+        return mkFileObj(p);
+      },
+      createFolder: async (p) => vFolders.add(p),
+    };
+    const app47 = {
+      vault: vault47,
+      workspace: { getLeavesOfType: () => [] },
+      fileManager: { renameFile: async (f, to) => { vFiles.set(to, vFiles.get(f.path)); vFiles.delete(f.path); } },
+    };
+
+    /* 2a) 只勾 Markdown 资料库（关闭 writeToCanvas），不设 targetCanvas 也能正常写入 */
+    const pMdOnly = new P(app47, { id: 'sfb' });
+    await pMdOnly.loadSettings();
+    pMdOnly.settings.writeToCanvas = false;
+    pMdOnly.settings.mdArchiveEnabled = true;
+    pMdOnly.settings.mdArchiveFolder = '收藏资料库';
+    pMdOnly.settings.mdArchiveByPlatform = true;
+    pMdOnly.settings.mdArchiveBase = true;
+    pMdOnly.settings.targetCanvas = '';
+    pMdOnly.queue = new Map();
+    await pMdOnly.ingest([
+      { id: 'BV1only000001', platform: 'bilibili', title: '仅存Markdown测试', author: 'UP主', url: 'https://www.bilibili.com/video/BV1only000001', at: new Date(2026, 11, 24).getTime() },
+      { id: '65f0a1b2c3d4e5f607182999', platform: 'xhs', title: '小红书存档测试', author: '小红薯', url: 'https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f607182999', at: new Date(2026, 11, 24).getTime() },
+    ]);
+    const nMdOnly = await pMdOnly.flushQueue({ force: true });
+    const biliNotePath = Array.from(vFiles.keys()).find((k) => k.startsWith('收藏资料库/B站/') && k.endsWith('.md'));
+    const xhsNotePath = Array.from(vFiles.keys()).find((k) => k.startsWith('收藏资料库/小红书/') && k.endsWith('.md'));
+    check('只勾 Markdown 时不填白板也能写入并按平台分目录 + 生成 .base',
+      nMdOnly === 2 && !!biliNotePath && !!xhsNotePath && vFiles.has('收藏资料库/收藏总览.base'),
+      Array.from(vFiles.keys()));
+
+    /* 保护用户手写笔记：同路径已存在时不覆盖 */
+    vFiles.set(biliNotePath, vFiles.get(biliNotePath) + '\n我的手写心得');
+    await pMdOnly.writeMarkdownArchive([
+      { id: 'BV1only000001', platform: 'bilibili', title: '仅存Markdown测试', author: 'UP主', url: 'https://www.bilibili.com/video/BV1only000001', at: new Date(2026, 11, 24).getTime() },
+    ]);
+    check('已有同路径 Markdown 笔记不会被覆盖', vFiles.get(biliNotePath).includes('我的手写心得'));
+
+    /* rebuildSynced 同步扫描 Markdown 资料库 */
+    pMdOnly.settings.synced = { douyin: [], bilibili: [], xhs: [], twitter: [] };
+    await pMdOnly.rebuildSynced();
+    check('rebuildSynced 能从 Markdown 资料库恢复去重记录',
+      pMdOnly.settings.synced.bilibili.includes('BV1only000001') &&
+      pMdOnly.settings.synced.xhs.includes('65f0a1b2c3d4e5f607182999'),
+      pMdOnly.settings.synced);
+
+    /* 2b) 两个输出都关掉时返回 0，不丢失队列 */
+    pMdOnly.settings.writeToCanvas = false;
+    pMdOnly.settings.mdArchiveEnabled = false;
+    pMdOnly.queue.set('bilibili:BV1keep000001', { id: 'BV1keep000001', platform: 'bilibili', title: '保留队列', url: 'u' });
+    const nNone = await pMdOnly.flushQueue({ force: true });
+    check('白板与 Markdown 都关掉时返回 0 且队列不丢失', nNone === 0 && pMdOnly.queue.size === 1);
+
+    /* 3) 方案 3 + 4 双轨联合：写白板 + 写 Markdown，达到阈值自动触发 AI 拆白板 */
+    vFiles.set('收件箱.canvas', JSON.stringify({ nodes: [], edges: [] }));
+    const pDual = new P(app47, { id: 'sfb' });
+    await pDual.loadSettings();
+    pDual.settings.writeToCanvas = true;
+    pDual.settings.mdArchiveEnabled = true;
+    pDual.settings.mdArchiveFolder = '收藏资料库';
+    pDual.settings.targetCanvas = '收件箱.canvas';
+    pDual.settings.autoAiOrganize = true;
+    pDual.settings.autoAiThreshold = 5;
+    pDual.settings.aiSplit = true;
+    pDual.settings.aiSplitFolder = '分类白板';
+    pDual.settings.aiApiKey = 'sk-test';
+    let aiTriggered = 0;
+    pDual.aiCallOverride = async () => {
+      aiTriggered++;
+      if (aiTriggered === 1) return '{"categories":["工具","设计"]}';
+      return '{"assign":{"0":"工具","1":"工具","2":"工具","3":"设计","4":"设计"}}';
+    };
+    pDual.queue = new Map();
+
+    /* 先写 3 条（未达阈值 5）→ 不触发 AI */
+    await pDual.ingest([
+      { id: 'BV1auto000001', platform: 'bilibili', title: '工具1', author: 'A', url: 'https://www.bilibili.com/video/BV1auto000001', at: new Date(2026, 11, 24).getTime() },
+      { id: 'BV1auto000002', platform: 'bilibili', title: '工具2', author: 'A', url: 'https://www.bilibili.com/video/BV1auto000002', at: new Date(2026, 11, 24).getTime() },
+      { id: 'BV1auto000003', platform: 'bilibili', title: '工具3', author: 'A', url: 'https://www.bilibili.com/video/BV1auto000003', at: new Date(2026, 11, 24).getTime() },
+    ]);
+    await pDual.flushQueue({ force: true });
+    check('收件箱 3 张（< 阈值 5）时不触发自动 AI 整理', aiTriggered === 0 && !vFiles.has('分类白板/工具.canvas'));
+
+    /* 再写 2 条（累计 5 张达到阈值）→ 自动触发 AI 拆成独立白板，同时 Markdown 也落盘 */
+    await pDual.ingest([
+      { id: 'BV1auto000004', platform: 'bilibili', title: '设计1', author: 'B', url: 'https://www.bilibili.com/video/BV1auto000004', at: new Date(2026, 11, 24).getTime() },
+      { id: 'BV1auto000005', platform: 'bilibili', title: '设计2', author: 'B', url: 'https://www.bilibili.com/video/BV1auto000005', at: new Date(2026, 11, 24).getTime() },
+    ]);
+    await pDual.flushQueue({ force: true });
+    const autoMdTool = Array.from(vFiles.keys()).filter((k) => k.startsWith('收藏资料库/工具/') && /BV1auto00000/.test(k));
+    const autoMdDesign = Array.from(vFiles.keys()).filter((k) => k.startsWith('收藏资料库/设计/') && /BV1auto00000/.test(k));
+    check('收件箱达到阈值 5 自动触发 AI 拆进独立分类白板且双轨 Markdown 自动归入主题文件夹',
+      aiTriggered > 0 &&
+      vFiles.has('分类白板/工具.canvas') &&
+      vFiles.has('分类白板/设计.canvas') &&
+      autoMdTool.length === 3 &&
+      autoMdDesign.length === 2 &&
+      vFiles.get(autoMdTool[0]).includes('category: "工具"') &&
+      vFiles.get(autoMdDesign[0]).includes('category: "设计"'),
+      { aiTriggered, autoMdTool, autoMdDesign, files: Array.from(vFiles.keys()) });
+
+    /* 4) 纯 Markdown 模式（关闭 writeToCanvas）也能独立运行 AI 整理并自动建主题文件夹 */
+    const pPureMd = new P(app47, { id: 'sfb' });
+    await pPureMd.loadSettings();
+    pPureMd.settings.writeToCanvas = false;
+    pPureMd.settings.mdArchiveEnabled = true;
+    pPureMd.settings.mdArchiveFolder = '收藏资料库';
+    pPureMd.settings.aiApiKey = 'sk-test';
+    pPureMd.settings.aiCategories = '工具, 设计';
+    let pureCalls = 0;
+    pPureMd.aiCallOverride = async () => {
+      pureCalls++;
+      return '{"assign":{"0":"效率工具","1":"生活方式"}}';
+    };
+    const rPure = await pPureMd.aiOrganize();
+    const movedEff = Array.from(vFiles.keys()).find((k) => k.startsWith('收藏资料库/效率工具/') && /BV1only000001/.test(k));
+    const movedLife = Array.from(vFiles.keys()).find((k) => k.startsWith('收藏资料库/生活方式/') && /65f0a1b2c3d4e5f607182999/.test(k));
+    check('纯 Markdown 模式下 AI 整理自动创建主题文件夹、写入 category 并追加回分类组',
+      rPure.ok === true &&
+      pureCalls > 0 &&
+      !!movedEff &&
+      !!movedLife &&
+      vFiles.get(movedEff).includes('category: "效率工具"') &&
+      vFiles.get(movedEff).includes('我的手写心得') &&
+      pPureMd.settings.aiCategories.includes('效率工具') &&
+      pPureMd.settings.aiCategories.includes('生活方式'),
+      { rPure, movedEff, movedLife, cats: pPureMd.settings.aiCategories });
+  }
+
+  console.log('\n[48] 多 API 端点管理、拉取服务端模型列表与响应测试');
+  {
+    check('resolveModelsEndpoint：裸地址自动补 /v1/models',
+      T.resolveModelsEndpoint('openai', 'http://127.0.0.1:3425') === 'http://127.0.0.1:3425/v1/models');
+    check('resolveModelsEndpoint：带 /v1 不重复拼接',
+      T.resolveModelsEndpoint('openai', 'http://127.0.0.1:3425/v1') === 'http://127.0.0.1:3425/v1/models');
+    check('resolveModelsEndpoint：完整 chat/completions 自动剥离后拼 /models',
+      T.resolveModelsEndpoint('openai', 'http://127.0.0.1:3425/v1/chat/completions') === 'http://127.0.0.1:3425/v1/models');
+    check('resolveModelsEndpoint：保留 /v4 版本前缀',
+      T.resolveModelsEndpoint('openai', 'https://open.bigmodel.cn/api/paas/v4') === 'https://open.bigmodel.cn/api/paas/v4/models');
+    check('resolveModelsEndpoint：Anthropic /v1/messages 转 /v1/models',
+      T.resolveModelsEndpoint('anthropic', 'https://api.anthropic.com/v1/messages') === 'https://api.anthropic.com/v1/models');
+
+    check('parseModelsResponse：解析 OpenAI {data:[{id}]} 且保留顺序去重',
+      T.parseModelsResponse({ data: [{ id: 'auto/deepseek-flash' }, { id: 'gemini/gemini-2.5-flash' }, { id: 'auto/deepseek-flash' }] }).join(',') ===
+      'auto/deepseek-flash,gemini/gemini-2.5-flash');
+    check('parseModelsResponse：兼容 Ollama {models:[{name}]}',
+      T.parseModelsResponse({ models: [{ name: 'qwen3:8b' }, { model: 'llama3' }] }).join(',') === 'qwen3:8b,llama3');
+
+    /* fetchAiModels：OpenAI Bearer / 错误处理 */
+    let gotReq = null;
+    const fm = await T.fetchAiModels(
+      { provider: 'openai', baseUrl: 'http://127.0.0.1:3425', apiKey: 'sk-test-key' },
+      async (req) => {
+        gotReq = req;
+        return { status: 200, json: { data: [{ id: 'auto/deepseek-flash' }, { id: 'group/local' }] } };
+      }
+    );
+    check('fetchAiModels 发 GET /v1/models + Bearer 头并返回模型列表',
+      fm.ok === true &&
+      gotReq &&
+      gotReq.method === 'GET' &&
+      gotReq.url === 'http://127.0.0.1:3425/v1/models' &&
+      gotReq.headers.Authorization === 'Bearer sk-test-key' &&
+      fm.models.length === 2,
+      { fm, gotReq });
+
+    let authErr = '';
+    try {
+      await T.fetchAiModels(
+        { provider: 'openai', baseUrl: 'http://127.0.0.1:3425', apiKey: 'bad' },
+        async () => ({ status: 401, text: 'Unauthorized' })
+      );
+    } catch (e) {
+      authErr = e.message;
+    }
+    check('fetchAiModels 遇 401 抛出明确错误', /401/.test(authErr), authErr);
+
+    /* testAiEndpoint：测延迟 + 兼容仅返回 reasoning_content 的思考模型 */
+    let testBody = null;
+    const tr = await T.testAiEndpoint(
+      { provider: 'openai', baseUrl: 'http://127.0.0.1:3425', apiKey: 'sk-test', model: 'auto/deepseek-flash' },
+      async (req) => {
+        testBody = JSON.parse(req.body);
+        return {
+          status: 200,
+          json: { choices: [{ message: { content: '', reasoning_content: '{"ok":true}' } }] },
+        };
+      }
+    );
+    check('testAiEndpoint 使用 256 max_tokens 且兼容 reasoning_content 思考模型',
+      tr.ok === true && testBody && testBody.max_tokens === 256 && tr.preview === '{"ok":true}' && typeof tr.latencyMs === 'number',
+      { tr, testBody });
+
+    /* 多端点加载迁移与切换同步 */
+    const pEp = new P(mockApp, { id: 'sfb' });
+    pEp.loadData = async () => ({
+      aiProvider: 'openai',
+      aiBaseUrl: 'http://127.0.0.1:11434',
+      aiApiKey: 'old-key',
+      aiModel: 'claude-haiku-5-5',
+    });
+    await pEp.loadSettings();
+    check('老配置自动迁移进 aiEndpoints 列表',
+      Array.isArray(pEp.settings.aiEndpoints) &&
+      pEp.settings.aiEndpoints.length === 1 &&
+      pEp.settings.aiEndpoints[0].baseUrl === 'http://127.0.0.1:11434',
+      pEp.settings.aiEndpoints);
+
+    const macEp = {
+      id: 'ep_local_gw',
+      name: 'Local Gateway',
+      provider: 'openai',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiKey: 'sk-lan',
+      model: 'auto/deepseek-flash',
+      models: ['auto/deepseek-flash', 'group/local'],
+    };
+    pEp.settings.aiEndpoints.push(macEp);
+    T.applyActiveAiEndpoint(pEp.settings, macEp);
+    check('切换端点后同步更新顶层 aiBaseUrl / aiApiKey / aiModel',
+      pEp.settings.activeAiEndpointId === 'ep_local_gw' &&
+      pEp.settings.aiBaseUrl === 'http://127.0.0.1:3425' &&
+      pEp.settings.aiApiKey === 'sk-lan' &&
+      pEp.settings.aiModel === 'auto/deepseek-flash',
+      pEp.settings);
+  }
+
+  console.log('\n[49] 文字卡片自适应高度与已有白板一键适配');
+  {
+    const shortTxt = '**短标题**\n\n作者 · 推特\n\n[▶ 打开原帖](https://x.com/a/status/1)';
+    const longTxt =
+      '**默默做了个决定，以后尽量不看中文账号的内容了，然后努力咬牙把每一篇深度技术文章都认真精读一遍，并且整理出完整的实验笔记和对比测试结论。**\n\n' +
+      '作者名很长 @author_handle · 推特\n收录 2026-12-24\n#AI工具 #深度阅读 #效率\n\n' +
+      '[▶ 打开原帖](https://x.com/author_handle/status/2037213353689702762?very_long_query_param=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)';
+    const hShort = T.estimateTextCardHeight(shortTxt, 220);
+    const hLong = T.estimateTextCardHeight(longTxt, 220);
+    const hLongWide = T.estimateTextCardHeight(longTxt, 420);
+    check('长文卡片在 220px 窄宽下高度显著大于短文卡片', hLong > hShort + 100 && hLong >= 300, { hShort, hLong });
+    check('同一段长文在更宽卡片下所需高度更低', hLongWide < hLong, { hLong, hLongWide });
+
+    const urlShort = '[▶ 打开原帖](https://x.com/a/status/1)';
+    const urlHuge = '[▶ 打开原帖](https://x.com/a/status/1?' + 'x=1&'.repeat(80) + ')';
+    check('超长 URL 不虚增 Markdown 链接显示高度',
+      T.estimateTextCardHeight(urlShort, 220) === T.estimateTextCardHeight(urlHuge, 220));
+
+    /* buildNodes：关闭自适应回落固定 textHeight，开启自适应按各自文本计算 */
+    const sFixed = { cardWidth: 220, maxPerRow: 2, gapX: 80, gapY: 90, textHeight: 176, autoCardHeight: false };
+    const nFixed = T.buildNodes([], [{ id: '1', platform: 'twitter', title: longTxt.slice(2, 90), author: 'A', url: 'https://x.com/a/status/1' }], sFixed);
+    check('关闭 autoCardHeight 时保持固定 textHeight=176', nFixed[0].height === 176, nFixed[0].height);
+
+    const sAuto = { cardWidth: 220, maxPerRow: 2, gapX: 80, gapY: 90, textHeight: 176, autoCardHeight: true };
+    const nAuto = T.buildNodes(
+      [],
+      [
+        { id: '1', platform: 'twitter', title: '短卡', author: 'A', url: 'https://x.com/a/status/1' },
+        { id: '2', platform: 'twitter', title: '这是一条非常非常长的中文标题用来测试窄卡片自适应折行高度是否足够完整显示所有文字而不会出现内部滚动条截断', author: '长作者名', url: 'https://x.com/a/status/2' },
+        { id: '3', platform: 'twitter', title: '第二行第一张', author: 'B', url: 'https://x.com/a/status/3' },
+      ],
+      sAuto
+    );
+    check('开启 autoCardHeight 时长卡更高且第二行卡片不与第一行重叠',
+      nAuto[1].height > nAuto[0].height + 60 && nAuto[2].y >= nAuto[1].y + nAuto[1].height + sAuto.gapY,
+      nAuto.map((x) => ({ y: x.y, h: x.height })));
+
+    /* fitCanvasCardHeights：对已有固定 176px 的白板一键重算高度并无重叠重排 */
+    const fMap = new Map();
+    fMap.set(
+      'board.canvas',
+      JSON.stringify({
+        nodes: [
+          { id: 'img1', type: 'file', file: 'video-covers/twitter-1.jpg', x: 0, y: 0, width: 220, height: 150 },
+          { id: 't1', type: 'text', text: longTxt, x: 0, y: 160, width: 220, height: 176, color: '5' },
+          { id: 't2', type: 'text', text: shortTxt, x: 0, y: 400, width: 220, height: 176, color: '5' },
+          { id: 'sfb-ai-index', type: 'text', text: '**分类白板**\n\n' + Array.from({ length: 12 }, (_, i) => `- [[x-fav-分类/分类${i}.canvas|分类${i}]]`).join('\n'), x: -450, y: 0, width: 360, height: 120, color: '4' },
+        ],
+        edges: [],
+      })
+    );
+    const mockFitApp = {
+      vault: {
+        getAbstractFileByPath: (p) => (fMap.has(p) ? { path: p } : null),
+        read: async (f) => fMap.get(f.path),
+        modify: async (f, s) => fMap.set(f.path, s),
+      },
+      workspace: { getLeavesOfType: () => [] },
+    };
+    const fitRes = await T.fitCanvasCardHeights(mockFitApp, 'board.canvas', sAuto);
+    const fitted = JSON.parse(fMap.get('board.canvas')).nodes;
+    const ft1 = fitted.find((n) => n.id === 't1');
+    const fi1 = fitted.find((n) => n.id === 'img1');
+    const fIdx = fitted.find((n) => n.id === 'sfb-ai-index');
+    check('fitCanvasCardHeights 更新卡片与目录卡高度且图卡文字卡保持对齐',
+      fitRes.cards === 2 &&
+      fitRes.updated >= 2 &&
+      ft1.height >= 300 &&
+      ft1.y === fi1.y + fi1.height + 10 &&
+      fIdx.height > 300,
+      { fitRes, ft1H: ft1.height, fIdxH: fIdx.height });
+  }
+
+  console.log('\n[50] 白板二合一左右切换导航（分类白板切换 + 卡片逐张聚焦）');
+  {
+    check('stepIndex：未选中时向右从第 0 项开始、向左从末尾开始',
+      T.stepIndex(-1, 1, 5) === 0 && T.stepIndex(-1, -1, 5) === 4);
+    check('stepIndex：首尾循环回绕且空列表返回 -1',
+      T.stepIndex(4, 1, 5) === 0 && T.stepIndex(0, -1, 5) === 4 && T.stepIndex(0, 1, 0) === -1);
+
+    const sorted = T.sortUnitsReadingOrder([
+      { id: 'c', x: 600, y: 20 },
+      { id: 'd', x: 0, y: 400 },
+      { id: 'a', x: 0, y: 0 },
+      { id: 'b', x: 300, y: 30 },
+    ]);
+    check('sortUnitsReadingOrder：同行容差内按 x 升序，跨行按 y 升序',
+      sorted.map((u) => u.id).join(',') === 'a,b,c,d',
+      sorted.map((u) => u.id));
+
+    const bbox = T.computeUnitBbox(
+      {
+        nodes: [
+          { x: 100, y: 200, width: 220, height: 180 },
+          { x: 100, y: 390, width: 220, height: 240 },
+        ],
+      },
+      80
+    );
+    check('computeUnitBbox：包住封面与文字卡并保留 80px 留白',
+      bbox.minX === 20 && bbox.minY === 120 && bbox.maxX === 400 && bbox.maxY === 710,
+      bbox);
+
+    /* 模拟分类白板切换与卡片逐张聚焦 */
+    let openedFile = '';
+    let lastBbox = null;
+    let selectedId = '';
+    const catFiles = [
+      { path: 'x-fav.canvas', extension: 'canvas' },
+      { path: 'x-fav-分类/编程.canvas', extension: 'canvas' },
+      { path: 'x-fav-分类/工具.canvas', extension: 'canvas' },
+      { path: 'x-fav-分类/其他.canvas', extension: 'canvas' },
+    ];
+    const mockLeaf = {
+      view: {
+        getViewType: () => 'canvas',
+        file: catFiles[1],
+        canvas: {
+          nodes: new Map([
+            ['t1', { id: 't1' }],
+            ['t2', { id: 't2' }],
+          ]),
+          getData: () => ({
+            nodes: [
+              { id: 't2', type: 'text', text: '**卡片二**\n\n[▶ 打开原帖](https://x.com/a/status/2)', x: 330, y: 0, width: 220, height: 200 },
+              { id: 't1', type: 'text', text: '**卡片一**\n\n[▶ 打开原帖](https://x.com/a/status/1)', x: 0, y: 0, width: 220, height: 200 },
+            ],
+          }),
+          selectOnly: (n) => (selectedId = n.id),
+          zoomToBbox: (b) => (lastBbox = b),
+        },
+      },
+      openFile: async (f) => {
+        openedFile = f.path;
+        mockLeaf.view.file = f;
+      },
+    };
+    const navApp = {
+      vault: {
+        adapter: { basePath: '' },
+        getFiles: () => catFiles,
+        getAbstractFileByPath: (p) => catFiles.find((f) => f.path === p) || null,
+      },
+      workspace: {
+        activeLeaf: mockLeaf,
+        getLeavesOfType: () => [mockLeaf],
+      },
+    };
+    const pNav = new P(navApp, { id: 'sfb' });
+    await pNav.loadSettings();
+    pNav.settings.targetCanvas = 'x-fav.canvas';
+    pNav.cardNavIndex = new Map();
+
+    const navList = T.listNavBoards(navApp, pNav.settings);
+    check('listNavBoards：「其他」排在末尾，其余按名称稳定排序',
+      navList.boards.length === 3 && navList.boards[2].name === '其他',
+      navList.boards);
+
+    await pNav.stepCategoryBoard(1, mockLeaf);
+    check('stepCategoryBoard(+1) 原地切换到下一块分类白板',
+      openedFile === 'x-fav-分类/其他.canvas' || openedFile === 'x-fav-分类/工具.canvas',
+      openedFile);
+
+    pNav.stepFocusedCard(1, mockLeaf);
+    check('stepFocusedCard(+1) 首次聚焦阅读顺序第 1 张卡并计算包围盒',
+      selectedId === 't1' && lastBbox && lastBbox.minX === -80 && lastBbox.maxX === 300,
+      { selectedId, lastBbox });
+
+    pNav.stepFocusedCard(1, mockLeaf);
+    check('stepFocusedCard(+1) 再点一次切到第 2 张卡',
+      selectedId === 't2' && lastBbox && lastBbox.minX === 250,
+      { selectedId, lastBbox });
   }
 
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);

@@ -2,7 +2,7 @@
   "name": "social-favboard",
   "version": "1.0.0",
   "private": true,
-  "description": "收藏夹画板：把社交媒体的喜欢与收藏（抖音 / B站 / 小红书 / 推特书签）整理成 Obsidian Canvas 白板卡片",
+  "description": "收藏夹画板：把抖音 / B站 / 小红书 / 推特书签增量同步到 Obsidian 白板与 Markdown+Bases 资料库，支持 OpenCLI+PM2 定时更新、多 API 端点 AI 主题归类、卡片自适应高度与白板左右切换导航",
   "author": "DajiaoFish",
   "scripts": {
     "test": "node test/e2e.test.js"

@@ -109,7 +109,7 @@ function loadPluginModule() {
   };
   vm.createContext(sandbox);
   const expose = `
-  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, resolvePlatformCanvasPath, listInboxCanvases, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, parseCardPreview, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
+  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, cleanupCanvasInvalidCards, resolvePlatformCanvasPath, listInboxCanvases, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, parseCardPreview, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, isInvalidCardUnit, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
   `;
   vm.runInContext(src + expose, sandbox);
   return sandbox.module.exports;
@@ -3267,6 +3267,63 @@ function loadPluginModule() {
       /xsec_token=abc/.test(xhs.url) &&
       /search_result/.test(xhs.searchUrl),
       xhs);
+  }
+
+  console.log('\n[53] 过滤与清理失效收藏卡片（B 站已失效视频等）');
+  {
+    check('isJunkTitle 拦截「已失效视频 / 视频已失效 / 作品已删除」',
+      T.isJunkTitle('已失效视频') === true &&
+      T.isJunkTitle('视频已失效') === true &&
+      T.isJunkTitle('作品已删除') === true &&
+      T.isJunkTitle('正常教程标题') === false);
+
+    const cFiles = new Map();
+    const mkFile = (p) => ({ path: p, extension: p.endsWith('.canvas') ? 'canvas' : 'md' });
+    const cApp = {
+      vault: {
+        getAbstractFileByPath: (p) => (cFiles.has(p) ? mkFile(p) : null),
+        read: async (f) => cFiles.get(f.path),
+        modify: async (f, s) => { cFiles.set(f.path, s); },
+        create: async (p, s) => { cFiles.set(p, s); return mkFile(p); },
+        createFolder: async () => {},
+        adapter: { exists: async () => false, remove: async () => {} },
+        getFiles: () => Array.from(cFiles.keys()).map(mkFile),
+      },
+      workspace: { getLeavesOfType: () => [], getActiveFile: () => null },
+    };
+
+    const pClean = new P(cApp, { id: 'social-favboard', dir: '.obsidian/plugins/social-favboard' });
+    await pClean.loadSettings();
+    pClean.queue = new Map();
+    pClean.settings.autoWrite = false;
+    await pClean.ingest([
+      { id: 'BV1dead000001', platform: 'bilibili', title: '已失效视频', author: '账号已注销', url: 'https://www.bilibili.com/video/BV1dead000001' },
+      { id: 'BV1good000001', platform: 'bilibili', title: '仍然可看的旧视频', author: '账号已注销', url: 'https://www.bilibili.com/video/BV1good000001' },
+    ]);
+    check('ingest 自动拦截「已失效视频」并保留标题正常的卡片',
+      !pClean.queue.has('bilibili:BV1dead000001') && pClean.queue.has('bilibili:BV1good000001'),
+      Array.from(pClean.queue.keys()));
+
+    cFiles.set('bilibili-fav.canvas', JSON.stringify({
+      nodes: [
+        { id: 'img-dead', type: 'file', file: 'video-covers/bilibili-BV1dead000001.jpg', x: 0, y: 0, width: 220, height: 137 },
+        { id: 'txt-dead', type: 'text', x: 0, y: 147, width: 220, height: 220, text: '**已失效视频**\n\n账号已注销 · B站 · 1:17:42\n收录 2026-12-24\n#未分类\n\n[▶ 打开原视频](https://www.bilibili.com/video/BV1dead000001)' },
+        { id: 'txt-ok', type: 'text', x: 260, y: 0, width: 220, height: 220, text: '**辛德拉皮肤绘制过程**\n\n账号已注销 · B站 · 41:15\n收录 2026-12-24\n#未分类\n\n[▶ 打开原视频](https://www.bilibili.com/video/BV1jW411H7JT)' },
+        { id: 'txt-short', type: 'text', x: 520, y: 0, width: 220, height: 180, text: '**赞**\n\nAlice @alice · 推特\n\n[▶ 打开原帖](https://x.com/alice/status/123)' },
+      ],
+      edges: [],
+    }));
+
+    const rClean = await T.cleanupCanvasInvalidCards(cApp, 'bilibili-fav.canvas', pClean.settings);
+    const after = JSON.parse(cFiles.get('bilibili-fav.canvas'));
+    check('cleanupCanvasInvalidCards 移除已失效视频及其配对封面，保留有效卡片与短标题推文',
+      rClean.removed === 1 &&
+      rClean.remaining === 2 &&
+      after.nodes.length === 2 &&
+      !after.nodes.some((n) => n.id === 'img-dead' || n.id === 'txt-dead') &&
+      after.nodes.some((n) => n.id === 'txt-ok') &&
+      after.nodes.some((n) => n.id === 'txt-short'),
+      { rClean, ids: after.nodes.map((n) => n.id) });
   }
 
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);

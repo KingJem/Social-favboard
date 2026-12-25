@@ -107,14 +107,16 @@ cli({
         if (!medias.length) break;
         for (const it of medias) {
           if (!it || !it.bvid || seen.has(it.bvid)) continue;
-          if (it.title === '已失效视频') continue;
+          const cleanTitle = String(it.title || '').replace(/\s+/g, ' ').trim();
+          if (!cleanTitle || /^(已失效视频|视频已失效|视频不见了|该视频已删除|已删除|已失效)$/.test(cleanTitle)) continue;
+          if (Number(it.attr) === 1 || Number(it.attr) === 9) continue;
           seen.add(it.bvid);
           collected++;
           const folderTag = folder.title && folder.title !== '默认收藏夹' ? [folder.title] : [];
           out.push({
             id: String(it.bvid),
             platform: 'bilibili',
-            title: String(it.title || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+            title: cleanTitle.slice(0, 300),
             author: String(it.upper?.name || '').trim(),
             cover: httpsUrl(it.cover),
             url: `https://www.bilibili.com/video/${it.bvid}`,

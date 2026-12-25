@@ -290,6 +290,10 @@ function extractIdsFromCanvas(json) {
 const JUNK_TITLE_RE =
   /^(icon|图标|头像|avatar|封面|cover|logo|placeholder|img|image|图片|视频|video|直播中|live|抖音|哔哩哔哩|bilibili)$/i;
 
+/** 各平台失效/已删除内容的占位标题（如 B 站「已失效视频」、抖音/小红书已删除作品） */
+const INVALID_TITLE_RE =
+  /^(已失效视频|视频已失效|视频不见了|作品已删除|该视频已删除|内容已删除|笔记已删除|该笔记已失效|已删除|已失效)$/i;
+
 /**
  * 平台占位/声明类文本。喜欢列表里被删除或屏蔽的视频，接口会返回占位条目：
  * 标题是平台的举报声明页脚（8 个不同视频共用同一句），封面也拿不到，
@@ -306,7 +310,19 @@ function isJunkTitle(t) {
   /* 结构化判定：占位页脚一律是「｜ 某某许可证/声明 ｜」的包裹格式，
    * 平台换文案也不怕 —— 整体被全角竖线包住直接判垃圾 */
   if (/^[｜|].+[｜|]$/.test(s)) return true;
-  return JUNK_TITLE_RE.test(s) || JUNK_HINT_RE.test(s);
+  return JUNK_TITLE_RE.test(s) || INVALID_TITLE_RE.test(s) || JUNK_HINT_RE.test(s);
+}
+
+/** 判断白板里的单张卡片单元是否为失效/垃圾占位卡片（不误伤正常短标题推文） */
+function isInvalidCardUnit(unit) {
+  if (!unit) return false;
+  const rawText = typeof unit.text === 'string' ? unit.text : unit.text && unit.text.text;
+  const title = String(unit.title || (rawText ? cardTitleOf(rawText) : '') || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!title) return false;
+  if (/^[｜|].+[｜|]$/.test(title)) return true;
+  return INVALID_TITLE_RE.test(title) || JUNK_TITLE_RE.test(title) || JUNK_HINT_RE.test(title);
 }
 
 /**
@@ -2158,6 +2174,62 @@ async function fitCanvasCardHeights(app, canvasPath, settings) {
   return { cards: units.length, updated };
 }
 
+/**
+ * 清理单块白板中的失效/占位卡片（例如 B 站「已失效视频」等）：
+ * - 连同其配对的封面图节点与关联边一起移除
+ * - 纯网格白板移除后自动紧凑重排，消除空洞；带分组框的白板保留原有分组布局
+ */
+async function cleanupCanvasInvalidCards(app, canvasPath, settings) {
+  const data = await readCanvas(app, canvasPath);
+  const nodes = Array.isArray(data.nodes) ? data.nodes.map((n) => Object.assign({}, n)) : [];
+  const edges = Array.isArray(data.edges) ? data.edges.slice() : [];
+  const units = collectUnits(nodes);
+  if (!units.length) return { removed: 0, remaining: 0 };
+
+  const badUnits = [];
+  const keptUnits = [];
+  for (const u of units) {
+    if (isInvalidCardUnit(u)) badUnits.push(u);
+    else keptUnits.push(u);
+  }
+  if (!badUnits.length) return { removed: 0, remaining: keptUnits.length };
+
+  const dropIds = new Set();
+  for (const u of badUnits) for (const n of u.nodes) dropIds.add(n.id);
+
+  const keptNodes = nodes.filter((n) => !dropIds.has(n.id));
+  const keptEdges = edges.filter((e) => !dropIds.has(e.fromNode) && !dropIds.has(e.toNode));
+  const hasGroups = keptNodes.some((n) => n.type === 'group');
+
+  if (!hasGroups && keptUnits.length) {
+    const keptCardIds = new Set();
+    for (const u of keptUnits) for (const n of u.nodes) keptCardIds.add(n.id);
+    const others = keptNodes.filter((n) => !keptCardIds.has(n.id));
+    const perRow = Math.max((settings && settings.maxPerRow) || 4, Math.ceil(Math.sqrt(keptUnits.length * 2)));
+    const lay = layoutUnits(
+      keptUnits.map((u) => ({ item: u, h: u.h, w: u.w })),
+      settings || DEFAULT_SETTINGS,
+      perRow
+    );
+    const placed = [];
+    for (const s of lay.slots) {
+      const u = s.item;
+      for (let k = 0; k < u.nodes.length; k++) {
+        const n = Object.assign({}, u.nodes[k]);
+        const off = (u.offsets && u.offsets[k]) || { x: 0, y: 0 };
+        n.x = s.x + off.x;
+        n.y = s.y + off.y;
+        placed.push(n);
+      }
+    }
+    await replaceCanvas(app, canvasPath, { nodes: others.concat(placed), edges: keptEdges });
+  } else {
+    await replaceCanvas(app, canvasPath, { nodes: keptNodes, edges: keptEdges });
+  }
+
+  return { removed: badUnits.length, remaining: keptUnits.length };
+}
+
 /* =========================================================
  * 白板二合一左右切换导航（分类白板切换 + 卡片逐张聚焦）
  * ========================================================= */
@@ -3798,6 +3870,26 @@ class VccSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName(T('清理失效收藏卡片', 'Clean up invalid/deleted cards'))
+      .setDesc(
+        T(
+          '扫描全部收件箱与分类白板，移除「已失效视频」等失效占位卡片及其封面节点，并自动紧凑重排。',
+          'Scans all inbox and category boards, removes deleted/unavailable placeholder cards (e.g. Bilibili "已失效视频") with their covers, and reflows the grid.'
+        )
+      )
+      .addButton((b) =>
+        b.setButtonText(T('立即清理失效卡片', 'Clean up now')).onClick(async () => {
+          b.setButtonText(T('清理中…', 'Cleaning…')).setDisabled(true);
+          try {
+            const r = await this.plugin.cleanupAllBoardsInvalidCards();
+            new Notice(r.message, 8000);
+          } finally {
+            b.setButtonText(T('立即清理失效卡片', 'Clean up now')).setDisabled(false);
+          }
+        })
+      );
+
+    new Setting(containerEl)
       .setName(T('显示白板底部左右切换条', 'Show bottom Canvas navigator bar'))
       .setDesc(
         T(
@@ -4316,6 +4408,15 @@ module.exports = class VideoCardCollector extends Plugin {
       name: '适配全部收藏白板卡片高度',
       callback: async () => {
         const r = await this.fitAllBoardsCardHeight();
+        new Notice(r.message, 8000);
+      },
+    });
+
+    this.addCommand({
+      id: 'cleanup-invalid-cards',
+      name: '清理全部白板中的失效收藏卡片（如已失效视频）',
+      callback: async () => {
+        const r = await this.cleanupAllBoardsInvalidCards();
         new Notice(r.message, 8000);
       },
     });
@@ -5225,6 +5326,43 @@ module.exports = class VideoCardCollector extends Plugin {
       cards,
       updated,
       message: `已适配 ${targets.length} 块白板、共 ${cards} 张卡片（调整 ${updated} 处高度）`,
+    };
+  }
+
+  async cleanupAllBoardsInvalidCards() {
+    const targets = listInboxCanvases(this.app, this.settings);
+    const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
+    const folder = splitFolderOf(this.settings, this.settings.targetCanvas || targets[0] || '', basePath);
+    if (folder) {
+      for (const name of listCategoryCanvases(this.app, folder)) {
+        const p = normalizePath(`${folder}/${name}.canvas`);
+        if (targets.indexOf(p) < 0 && this.app.vault.getAbstractFileByPath(p)) targets.push(p);
+      }
+    }
+    if (!targets.length) return { ok: false, boards: 0, removed: 0, remaining: 0, message: '未找到可清理的收藏白板' };
+
+    let removed = 0;
+    let remaining = 0;
+    let touched = 0;
+    for (const p of targets) {
+      try {
+        const r = await cleanupCanvasInvalidCards(this.app, p, this.settings);
+        removed += r.removed;
+        remaining += r.remaining;
+        if (r.removed > 0) touched++;
+      } catch (e) {
+        /* 单块失败跳过 */
+      }
+    }
+    return {
+      ok: true,
+      boards: targets.length,
+      touched,
+      removed,
+      remaining,
+      message: removed
+        ? `已从 ${touched} 块白板清理 ${removed} 张失效卡片，剩余 ${remaining} 张有效卡片`
+        : `已扫描 ${targets.length} 块白板（共 ${remaining} 张卡片），未发现失效卡片`,
     };
   }
 

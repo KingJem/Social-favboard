@@ -34,8 +34,8 @@
     twitter: /twimg\.com/i,
   };
 
-  /* 无意义标题黑名单：图片 alt 常是 "icon" 这类占位文本 */
-  const JUNK_TITLE = /^(icon|图标|头像|avatar|封面|cover|logo|placeholder|img|image|图片|视频|video|直播中|live)$/i;
+  /* 无意义标题黑名单：图片 alt 常是 "icon" 这类占位文本，以及各平台已失效/已删除占位标题 */
+  const JUNK_TITLE = /^(icon|图标|头像|avatar|封面|cover|logo|placeholder|img|image|图片|视频|video|直播中|live|已失效视频|视频已失效|视频不见了|作品已删除|该视频已删除|内容已删除|笔记已删除|该笔记已失效|已删除|已失效)$/i;
   /* 平台占位声明（被删除/屏蔽视频的标题就是这段举报页脚），收进来全是垃圾卡 */
   const JUNK_HINT = /违法和不良信息举报|专项举报|算法推荐|网络文化经营许可证|京网文|[\w.+-]+@(?:douyin|bytedance|bilibili|xiaohongshu)\.com|400-\d{3,4}-\d{3,4}/i;
 
@@ -432,10 +432,12 @@
         const list = dd.medias || [];
         for (const it of list) {
           if (!it || !it.bvid) continue;
+          const rawTitle = String(it.title || '').trim();
+          if (!rawTitle || isJunkTitle(rawTitle) || Number(it.attr) === 1 || Number(it.attr) === 9) continue;
           out.push({
             id: String(it.bvid),
             platform: 'bilibili',
-            title: String(it.title || '').trim().slice(0, 300),
+            title: rawTitle.slice(0, 300),
             author: (it.upper && it.upper.name) || '',
             cover: String(it.cover || '').replace(/^http:/, 'https:'),
             url: `https://www.bilibili.com/video/${it.bvid}`,

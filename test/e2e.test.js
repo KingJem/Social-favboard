@@ -3326,6 +3326,57 @@ function loadPluginModule() {
       { rClean, ids: after.nodes.map((n) => n.id) });
   }
 
+  console.log('\n[54] OpenCLI 初始全量模式 + 定时增量自动切换');
+  {
+    const { pathToFileURL } = require('url');
+    const syncMod = await import(pathToFileURL(path.join(BASE, 'opencli-sync', 'sync.mjs')).href);
+
+    const pInit = syncMod.parseArgs(['--init', '--only', 'bilibili,twitter', '--limit', '2000']);
+    const pInc = syncMod.parseArgs(['--incremental', '--status', '--reset-init']);
+    check('parseArgs 正确解析 --init / --incremental / --status / --reset-init 与大上限 --limit',
+      pInit.full === true &&
+      pInit.only.join(',') === 'bilibili,twitter' &&
+      pInit.limit === 2000 &&
+      pInc.incremental === true &&
+      pInc.status === true &&
+      pInc.resetInit === true,
+      { pInit, pInc });
+
+    const cfgAuto = { autoInit: true, limit: 30, fullLimit: 5000 };
+    const stPartial = { initialized: { bilibili: { doneAt: '2026-12-25T00:00:00.000Z', total: 161 } } };
+    const srcBili = { name: 'bilibili', platform: 'bilibili', allFolders: true, limit: 30 };
+    const srcXhs = { name: 'xhs-saved', platform: 'xhs', tab: 'saved', limit: 30 };
+    const srcTw = { name: 'twitter', platform: 'twitter', limit: 30 };
+
+    check('autoInit 开启时：未初始化源自动走 full，已初始化源自动切回 incremental',
+      syncMod.decideSourceMode(srcXhs, {}, cfgAuto, stPartial) === 'full' &&
+      syncMod.decideSourceMode(srcBili, {}, cfgAuto, stPartial) === 'incremental',
+      {
+        xhs: syncMod.decideSourceMode(srcXhs, {}, cfgAuto, stPartial),
+        bili: syncMod.decideSourceMode(srcBili, {}, cfgAuto, stPartial),
+      });
+
+    check('--init 强制全量、--incremental 强制增量均优先于 autoInit 状态',
+      syncMod.decideSourceMode(srcBili, { full: true }, cfgAuto, stPartial) === 'full' &&
+      syncMod.decideSourceMode(srcXhs, { incremental: true }, cfgAuto, stPartial) === 'incremental');
+
+    const biliFullArgs = syncMod.buildOpenCliArgs(srcBili, 'full', cfgAuto, 0);
+    const biliIncArgs = syncMod.buildOpenCliArgs(srcBili, 'incremental', cfgAuto, 0);
+    const twFullArgs = syncMod.buildOpenCliArgs(srcTw, 'full', cfgAuto, 0, { resumeFile: 'r.json', outFile: 'o.jsonl' });
+    const twIncArgs = syncMod.buildOpenCliArgs(srcTw, 'incremental', cfgAuto, 0);
+    check('buildOpenCliArgs 为全量模式附加 --full / --all（推特带断点文件），增量模式只带小 limit',
+      biliFullArgs.includes('--full') && biliFullArgs.includes('5000') &&
+      !biliIncArgs.includes('--full') && biliIncArgs.includes('30') &&
+      twFullArgs.includes('--all') && twFullArgs.includes('--resume-file') && twFullArgs.includes('--output-file') &&
+      !twIncArgs.includes('--all') && twIncArgs.includes('30'),
+      { biliFullArgs, biliIncArgs, twFullArgs, twIncArgs });
+
+    const parsedJsonl = syncMod.parseJsonlRows('{"id":"1","text":"hi"}\n{"id":"1","text":"dup"}\nbad-line\n{"id":"2","text":"ok"}\n');
+    check('parseJsonlRows 正确去重并忽略坏行',
+      parsedJsonl.length === 2 && parsedJsonl[0].id === '1' && parsedJsonl[1].id === '2',
+      parsedJsonl);
+  }
+
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => {

@@ -141,13 +141,19 @@ cli({
   browser: true,
   args: [
     { name: 'tab', type: 'string', default: 'saved', help: 'saved（收藏）或 liked（赞过）' },
-    { name: 'limit', type: 'int', default: 30, help: '拉取的最大条数（1-100）' },
+    { name: 'full', type: 'boolean', default: false, help: '初始全量模式：持续翻页拉取全部收藏/赞过直到末尾' },
+    { name: 'limit', type: 'int', default: 0, help: '拉取的最大条数（增量默认 30；--full 默认 5000）' },
   ],
   columns: ['id', 'platform', 'title', 'author', 'cover', 'url'],
   func: async (page, kwargs) => {
     const tab = String(kwargs.tab || 'saved').toLowerCase() === 'liked' ? 'liked' : 'saved';
     const profileTab = tab === 'liked' ? 'liked' : 'fav';
-    const limit = Math.max(1, Math.min(100, Number(kwargs.limit) || 30));
+    const isFull = Boolean(kwargs.full);
+    const rawLimit = Number(kwargs.limit) || 0;
+    const limit = isFull
+      ? Math.max(1, Math.min(5000, rawLimit || 5000))
+      : Math.max(1, Math.min(1000, rawLimit || 30));
+    const maxPages = isFull ? 200 : 15;
 
     await page.goto('https://www.xiaohongshu.com/explore');
     await page.wait(2);
@@ -186,10 +192,10 @@ cli({
         if (item && !rows.has(item.id)) rows.set(item.id, item);
       }
       if (state.error === 'security') break;
-      if (rows.size >= limit || !state.hasMore || pages >= 15 || (prev && state.count <= prev.count)) break;
+      if (rows.size >= limit || !state.hasMore || pages >= maxPages || (prev && state.count <= prev.count)) break;
       prev = state;
       pages++;
-      await page.wait(0.7);
+      await page.wait(isFull ? 0.85 : 0.7);
       state = await readStore(prev.count);
     }
 

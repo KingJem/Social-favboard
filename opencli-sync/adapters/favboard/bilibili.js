@@ -59,11 +59,16 @@ cli({
   args: [
     { name: 'fid', type: 'int', required: false, help: '指定收藏夹 ID（留空时按 --all 或默认收藏夹抓取）' },
     { name: 'all', type: 'boolean', default: false, help: '抓取账号下全部收藏夹' },
-    { name: 'limit', type: 'int', default: 30, help: '每个收藏夹拉取的最大条数（1-100）' },
+    { name: 'full', type: 'boolean', default: false, help: '初始全量模式：翻页拉取收藏夹全部视频直到末尾' },
+    { name: 'limit', type: 'int', default: 0, help: '每个收藏夹拉取的最大条数（增量默认 30；--full 默认 5000）' },
   ],
   columns: ['id', 'platform', 'title', 'author', 'cover', 'url', 'duration', 'folder'],
   func: async (page, kwargs) => {
-    const limit = Math.max(1, Math.min(100, Number(kwargs.limit) || 30));
+    const isFull = Boolean(kwargs.full);
+    const rawLimit = Number(kwargs.limit) || 0;
+    const limit = isFull
+      ? Math.max(1, Math.min(10000, rawLimit || 5000))
+      : Math.max(1, Math.min(1000, rawLimit || 30));
     const nav = await getNav(page);
     const mid = nav?.data?.mid;
     if (!mid) {
@@ -128,7 +133,7 @@ cli({
         }
         if (!data.has_more) break;
         pn++;
-        await page.wait(0.35);
+        await page.wait(isFull ? 0.45 : 0.35);
       }
     }
     return out;

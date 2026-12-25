@@ -3,11 +3,15 @@
 本目录提供一套零第三方依赖的后台定时同步套件：通过 [OpenCLI](https://github.com/jackwener/OpenCLI) 复用你本机已登录的 Chrome 会话，由 **PM2** 按 Cron 定时增量抓取 **B站收藏夹、小红书收藏/赞过、抖音喜欢/收藏、推特书签**，并推送到 Obsidian 的 **Social Favboard** 插件端口。
 
 ```text
-PM2 Cron (如每 6 小时)
+首次运行 / --init（初始全量模式）
+  └─▶ 持续翻页/滚动拉取每个收藏夹的全部条目直到末尾（大批量按 100 条分片推送）
+        └─▶ 完成后记录到 ~/.opencli/favboard-state.json
+
+PM2 Cron 定时启动（增量模式，如每 6 小时）
   └─▶ opencli-sync/sync.mjs
         ├─ 1. 探测 Obsidian 插件 (127.0.0.1:27123~27128 /ping)
-        ├─ 2. 若在线：先补发离线暂存，并调 /synced 拉取已收 ID
-        ├─ 3. 调用 OpenCLI 拉取各平台最新条目（单平台失败自动跳过）
+        ├─ 2. 若在线：分片补发离线暂存，并调 /synced 拉取已收 ID
+        ├─ 3. 检查 favboard-state.json：已初始化源只拉顶部最新 limit 条；新开启的源自动补跑一次全量
         ├─ 4. 对比历史 ID，只保留新增条目
         └─ 5. POST /collect 写入白板（Obsidian 未开时自动落盘暂存）
 ```
@@ -69,7 +73,10 @@ node opencli-sync/sync.mjs --install-adapters
 
 ```json
 {
+  "autoInit": true,
   "limit": 30,
+  "fullLimit": 5000,
+  "fullTimeoutSec": 600,
   "obsidianPortRange": [27123, 27124, 27125, 27126, 27127, 27128],
   "sources": [
     { "name": "bilibili", "platform": "bilibili", "enabled": true, "allFolders": true, "limit": 30 },
@@ -82,15 +89,33 @@ node opencli-sync/sync.mjs --install-adapters
 }
 ```
 
+- `autoInit`（默认 `true`）：开启后，**尚未初始化过的源首次运行时自动走「初始全量模式」**（翻页拉完整份收藏夹并记录到 `~/.opencli/favboard-state.json`），之后每次 PM2 定时启动自动切为「增量模式」。以后新开启某个平台（如启用抖音）时，也仅对该新平台补跑一次全量。
+- `limit`：增量模式下每次抓取列表顶部的最大条数（建议 20~30，避免高频翻页触发风控）。
+- `fullLimit` / `fullTimeoutSec`：初始全量模式的安全上限（默认 5000 条）与单源超时时间（默认 600 秒）。
 - `enabled`：开关该同步源。
-- `limit`：每次抓取该列表顶部的最大条数（增量同步建议 20~30，避免高频翻页触发风控）。
 - `allFolders` / `fid`（仅 B站）：`allFolders: true` 遍历全部收藏夹；如果只想同步某一个收藏夹，添加 `"fid": 123456789` 即可。
 
-### 3. 先试跑验证（不写入白板）
+### 3. 初始全量模式与常用命令
 
 ```powershell
-node opencli-sync/sync.mjs --dry-run --limit 5
-# 或只测某几个源
+# 查看各平台初始化状态（哪些已全量、下次运行是什么模式、暂存条数）
+node opencli-sync/sync.mjs --status
+
+# 手动立即执行「初始全量模式」（加载全部收藏条目，完成后自动标记，之后定时只跑增量）
+node opencli-sync/sync.mjs --init
+
+# 只对单个平台执行初始全量（例如先把 B 站全部收齐）
+node opencli-sync/sync.mjs --init --only bilibili
+
+# 强制走增量模式（即使某源还没初始化）
+node opencli-sync/sync.mjs --incremental
+
+# 重置初始化状态（下次运行将重新跑全量；可配合 --only 仅重置单平台）
+node opencli-sync/sync.mjs --reset-init
+node opencli-sync/sync.mjs --reset-init --only xhs-saved
+
+# 试跑验证（不写入白板、不改动初始化状态）
+node opencli-sync/sync.mjs --dry-run --incremental --limit 5
 node opencli-sync/sync.mjs --dry-run --only bilibili,xhs-saved --limit 3
 ```
 
@@ -149,7 +174,8 @@ pm2 save
 | 文件路径 | 用途 |
 |---|---|
 | `~/.opencli/clis/favboard/` | 安装后的自定义适配器（B站 / 小红书 / 抖音） |
-| `~/.opencli/favboard-pending.json` | 离线暂存队列（Obsidian 未开启时写入，下次连上自动补发） |
+| `~/.opencli/favboard-state.json` | 各同步源初始全量完成记录（决定自动走全量还是增量） |
+| `~/.opencli/favboard-pending.json` | 离线暂存队列（Obsidian 未开启时写入，上限 20000 条，下次连上自动分片补发） |
 | `~/.opencli/favboard-known.json` | 本地历史 ID 缓存（连上 Obsidian 时会自动与 `/synced` 对齐） |
 | `~/.opencli/favboard-sync.log` | `sync.mjs` 自身记录的增量汇总日志 |
 | `~/.opencli/pm2-favboard-out.log` | PM2 标准输出日志 |

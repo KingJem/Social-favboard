@@ -1,5 +1,8 @@
 {
+  "autoInit": true,
   "limit": 30,
+  "fullLimit": 5000,
+  "fullTimeoutSec": 600,
   "obsidianPortRange": [27123, 27124, 27125, 27126, 27127, 27128],
   "sources": [
     {

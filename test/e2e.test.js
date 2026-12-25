@@ -109,7 +109,7 @@ function loadPluginModule() {
   };
   vm.createContext(sandbox);
   const expose = `
-  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
+  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, resolvePlatformCanvasPath, listInboxCanvases, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
   `;
   vm.runInContext(src + expose, sandbox);
   return sandbox.module.exports;
@@ -3080,6 +3080,125 @@ function loadPluginModule() {
     check('stepFocusedCard(+1) 再点一次切到第 2 张卡',
       selectedId === 't2' && lastBbox && lastBbox.minX === 250,
       { selectedId, lastBbox });
+  }
+
+  console.log('\n[51] 按平台分收件箱白板（可覆盖默认文件名）+ 全平台统一 AI 话题总结');
+  {
+    /* 1) 路径解析：默认文件名、继承主白板子目录、自定义覆盖 */
+    const sDef = { splitInboxByPlatform: true, targetCanvas: '收藏/x-fav.canvas', platformCanvases: {} };
+    check('各平台留空时自动用默认文件名并跟随主白板子目录',
+      T.resolvePlatformCanvasPath(sDef, 'bilibili') === '收藏/bilibili-fav.canvas' &&
+      T.resolvePlatformCanvasPath(sDef, 'xhs') === '收藏/xhs-fav.canvas' &&
+      T.resolvePlatformCanvasPath(sDef, 'douyin') === '收藏/douyin-fav.canvas' &&
+      T.resolvePlatformCanvasPath(sDef, 'twitter') === '收藏/x-fav.canvas');
+
+    const sCustom = {
+      splitInboxByPlatform: true,
+      targetCanvas: 'x-fav.canvas',
+      platformCanvases: { bilibili: '我的B站收藏', xhs: '小红书/精选.canvas', douyin: '', twitter: '' },
+    };
+    check('自定义文件名可覆盖默认设置（缺 .canvas 自动补全）',
+      T.resolvePlatformCanvasPath(sCustom, 'bilibili') === '我的B站收藏.canvas' &&
+      T.resolvePlatformCanvasPath(sCustom, 'xhs') === '小红书/精选.canvas' &&
+      T.resolvePlatformCanvasPath(sCustom, 'douyin') === 'douyin-fav.canvas' &&
+      T.resolvePlatformCanvasPath(sCustom, 'twitter') === 'x-fav.canvas');
+
+    /* 2) 分平台写入自动建白板 + 全平台收件箱统一 AI 话题拆分到同一目录 */
+    const pFiles = new Map();
+    const pFolders = new Set();
+    const mkF = (p) => ({ path: p, extension: p.includes('.') ? p.split('.').pop() : '' });
+    const pApp = {
+      vault: {
+        adapter: {
+          basePath: '',
+          exists: async (p) => pFiles.has(p) || pFolders.has(p),
+          write: async (p, s) => pFiles.set(p, s),
+          remove: async (p) => pFiles.delete(p),
+        },
+        getAbstractFileByPath: (p) => (pFiles.has(p) ? mkF(p) : pFolders.has(p) ? { path: p } : null),
+        getFiles: () => Array.from(pFiles.keys()).map(mkF),
+        read: async (f) => pFiles.get(f.path),
+        modify: async (f, s) => pFiles.set(f.path, s),
+        create: async (p, s) => {
+          pFiles.set(p, s);
+          return mkF(p);
+        },
+        createFolder: async (p) => pFolders.add(p),
+      },
+      workspace: { getLeavesOfType: () => [] },
+    };
+
+    const pMulti = new P(pApp, { id: 'sfb' });
+    await pMulti.loadSettings();
+    pMulti.settings.targetCanvas = 'x-fav.canvas';
+    pMulti.settings.splitInboxByPlatform = true;
+    pMulti.settings.platformCanvases = {
+      douyin: 'douyin-fav.canvas',
+      bilibili: 'bilibili-fav.canvas',
+      xhs: '自定义小红书.canvas',
+      twitter: 'x-fav.canvas',
+    };
+    pMulti.settings.aiSplit = true;
+    pMulti.settings.aiSplitFolder = '';
+    pMulti.settings.aiApiKey = 'sk-test';
+    pMulti.queue = new Map();
+
+    await pMulti.ingest([
+      { id: 'BV1plat000001', platform: 'bilibili', title: 'B站 AI Agent 教程', author: 'UP', url: 'https://www.bilibili.com/video/BV1plat000001' },
+      { id: '65f0a1b2c3d4e5f607182888', platform: 'xhs', title: '小红书 AI 工具分享', author: '薯', url: 'https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f607182888' },
+      { id: '2000000000000000099', platform: 'twitter', title: '推特 美食探店', author: 'T', url: 'https://x.com/t/status/2000000000000000099' },
+    ]);
+    const writtenN = await pMulti.flushQueue({ force: true });
+    check('分平台写入自动创建各平台独立收件箱白板且不混杂',
+      writtenN === 3 &&
+      pFiles.has('bilibili-fav.canvas') &&
+      pFiles.has('自定义小红书.canvas') &&
+      pFiles.has('x-fav.canvas') &&
+      JSON.parse(pFiles.get('bilibili-fav.canvas')).nodes.length === 1 &&
+      JSON.parse(pFiles.get('自定义小红书.canvas')).nodes.length === 1 &&
+      JSON.parse(pFiles.get('x-fav.canvas')).nodes.length === 1,
+      Array.from(pFiles.keys()));
+
+    /* 3) 全平台统一 AI 整理：一次性汇总 3 个收件箱，把 B站和小红书同话题归进同一块全平台主题白板 */
+    let calls = 0;
+    let promptSeen = '';
+    pMulti.aiCallOverride = async (_sys, user) => {
+      calls++;
+      if (calls === 1) {
+        promptSeen = user;
+        return '{"categories":["AI工具","美食"]}';
+      }
+      return '{"assign":{"0":"美食","1":"AI工具","2":"AI工具"}}';
+    };
+    const rUni = await pMulti.aiOrganize();
+    const aiBoardNodes = JSON.parse(pFiles.get('x-fav-分类/AI工具.canvas') || '{"nodes":[]}').nodes;
+    const foodBoardNodes = JSON.parse(pFiles.get('x-fav-分类/美食.canvas') || '{"nodes":[]}').nodes;
+    check('全平台 AI 话题总结一次性汇总全部收件箱并拆进统一分类白板目录',
+      rUni.ok === true &&
+      promptSeen.includes('B站 AI Agent 教程') &&
+      promptSeen.includes('小红书 AI 工具分享') &&
+      promptSeen.includes('推特 美食探店') &&
+      aiBoardNodes.length === 2 &&
+      foodBoardNodes.length === 1,
+      { rUni, aiCount: aiBoardNodes.length, foodCount: foodBoardNodes.length, keys: Array.from(pFiles.keys()) });
+
+    /* 4) 跨平台收件箱累计满额触发自动 AI 整理 */
+    pMulti.settings.autoAiOrganize = true;
+    pMulti.settings.autoAiThreshold = 5;
+    let autoCalls = 0;
+    pMulti.aiCallOverride = async () => {
+      autoCalls++;
+      return '{"assign":{"0":"AI工具","1":"AI工具","2":"AI工具","3":"AI工具","4":"AI工具"}}';
+    };
+    await pMulti.ingest([
+      { id: 'BV1plat000002', platform: 'bilibili', title: 'B1', author: 'U', url: 'https://www.bilibili.com/video/BV1plat000002' },
+      { id: 'BV1plat000003', platform: 'bilibili', title: 'B2', author: 'U', url: 'https://www.bilibili.com/video/BV1plat000003' },
+      { id: '65f0a1b2c3d4e5f607182889', platform: 'xhs', title: 'X1', author: 'S', url: 'https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f607182889' },
+      { id: '65f0a1b2c3d4e5f607182890', platform: 'xhs', title: 'X2', author: 'S', url: 'https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f607182890' },
+      { id: '2000000000000000100', platform: 'twitter', title: 'T1', author: 'T', url: 'https://x.com/t/status/2000000000000000100' },
+    ]);
+    await pMulti.flushQueue({ force: true });
+    check('分平台收件箱累计张数达到阈值时自动触发全平台 AI 整理', autoCalls > 0, autoCalls);
   }
 
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);

@@ -85,6 +85,12 @@ const CANVAS_COLORS = [
 /* 新增平台只改这里：键名同时是去重记录的分桶名、封面文件名前缀 */
 const PLATFORM_KEYS = ['douyin', 'bilibili', 'xhs', 'twitter'];
 const PLATFORM_LABEL = { douyin: '抖音', bilibili: 'B站', xhs: '小红书', twitter: '推特' };
+const DEFAULT_PLATFORM_CANVASES = {
+  douyin: 'douyin-fav.canvas',
+  bilibili: 'bilibili-fav.canvas',
+  xhs: 'xhs-fav.canvas',
+  twitter: 'x-fav.canvas',
+};
 
 function emptySynced() {
   const o = {};
@@ -127,6 +133,9 @@ const DEFAULT_SETTINGS = {
   /* 「其他」分组（没命中任何关键词的卡片）的颜色 */
   otherGroupColor: '5',
   targetCanvas: '',
+  /* 按平台分收件箱白板写入（默认各平台独立文件名，可自定义覆盖；AI 整理时自动汇总全平台收件箱统一归类） */
+  splitInboxByPlatform: false,
+  platformCanvases: Object.assign({}, DEFAULT_PLATFORM_CANVASES),
   /* 分类类型文件（库内相对路径，可留空）。只是可选的展示内容，不参与采集与写入 */
   conceptFile: '分类类型-灵感体系.md',
   /* Skill 生成的白板文件（绝对路径），供“从 Skill 输出文件导入白板”命令使用 */
@@ -1644,6 +1653,52 @@ async function ensureFolder(app, dir) {
   }
 }
 
+/** 解析单个平台的收件箱白板路径：优先自定义覆盖，留空用默认文件名（跟随主白板所在目录） */
+function resolvePlatformCanvasPath(settings, platform, basePath) {
+  const s = settings || {};
+  const main = toVaultPath(s.targetCanvas, basePath);
+  if (!s.splitInboxByPlatform) return main;
+
+  const customMap = s.platformCanvases && typeof s.platformCanvases === 'object' ? s.platformCanvases : {};
+  let raw = toVaultPath(customMap[platform], basePath);
+  if (raw) {
+    if (!/\.canvas$/i.test(raw)) raw += '.canvas';
+    return normalizePath(raw);
+  }
+
+  if (platform === 'twitter' && main) return normalizePath(main);
+  const defName = DEFAULT_PLATFORM_CANVASES[platform] || `${platform || 'social'}-fav.canvas`;
+  const slash = main.lastIndexOf('/');
+  const parent = slash > 0 ? main.slice(0, slash) : '';
+  return normalizePath(parent ? `${parent}/${defName}` : defName);
+}
+
+/** 获取当前配置下所有存在的收件箱白板路径（去重） */
+function listInboxCanvases(app, settings) {
+  const basePath = app && app.vault && app.vault.adapter && app.vault.adapter.basePath;
+  const s = settings || {};
+  const candidates = [];
+  const main = toVaultPath(s.targetCanvas, basePath);
+  if (main) candidates.push(normalizePath(main));
+  if (s.splitInboxByPlatform) {
+    for (const k of PLATFORM_KEYS) {
+      const p = resolvePlatformCanvasPath(s, k, basePath);
+      if (p && candidates.indexOf(p) < 0) candidates.push(p);
+    }
+  }
+  return candidates.filter((p) => !!(app && app.vault && app.vault.getAbstractFileByPath(p)));
+}
+
+async function ensureCanvasFile(app, canvasPath) {
+  const clean = normalizePath(canvasPath || '');
+  if (!clean) throw new Error('白板路径为空');
+  const existing = app.vault.getAbstractFileByPath(clean);
+  if (existing) return existing;
+  const slash = clean.lastIndexOf('/');
+  if (slash > 0) await ensureFolder(app, clean.slice(0, slash));
+  return await app.vault.create(clean, JSON.stringify({ nodes: [], edges: [] }, null, '\t'));
+}
+
 /** 分类白板放在哪个文件夹：设置里没填就用「主白板名-分类」 */
 function splitFolderOf(settings, canvasPath, basePath) {
   const raw = String((settings && settings.aiSplitFolder) || '').trim();
@@ -2149,17 +2204,31 @@ function computeUnitBbox(unit, pad) {
   return { minX: minX - p, minY: minY - p, maxX: maxX + p, maxY: maxY + p };
 }
 
-/** 获取可切换的收藏白板列表：{ mainPath, folder, boards: [{ name, path }] } */
+/** 获取可切换的收藏白板列表：{ mainPath, folder, inboxes: [{ label, path }], boards: [{ name, path }] } */
 function listNavBoards(app, settings) {
-  const mainPath = normalizePath((settings && settings.targetCanvas) || '');
   const basePath = app && app.vault && app.vault.adapter && app.vault.adapter.basePath;
+  const mainPath = normalizePath(toVaultPath((settings && settings.targetCanvas) || '', basePath));
   const folder = splitFolderOf(settings || {}, mainPath, basePath);
   const names = folder ? sortCategoryNames(listCategoryCanvases(app, folder)) : [];
   const boards = names.map((name) => ({
     name,
     path: normalizePath(`${folder}/${name}.canvas`),
   }));
-  return { mainPath, folder, boards };
+  const inboxes = [];
+  const seen = new Set();
+  if (settings && settings.splitInboxByPlatform) {
+    for (const k of PLATFORM_KEYS) {
+      const p = resolvePlatformCanvasPath(settings, k, basePath);
+      if (!p || seen.has(p)) continue;
+      if (app && app.vault && !app.vault.getAbstractFileByPath(p)) continue;
+      seen.add(p);
+      inboxes.push({ label: `${PLATFORM_LABEL[k] || k}收件箱`, path: p });
+    }
+  }
+  if (mainPath && !seen.has(mainPath) && (!app || !app.vault || app.vault.getAbstractFileByPath(mainPath))) {
+    inboxes.unshift({ label: '主白板', path: mainPath });
+  }
+  return { mainPath, folder, inboxes, boards };
 }
 
 function readLiveCanvasNodes(view) {
@@ -3476,8 +3545,8 @@ class VccSettingTab extends PluginSettingTab {
       .setName(T('默认写入白板', 'Default board'))
       .setDesc(
         T(
-          '填相对 vault 的路径，例如：卡片/我的收藏.canvas（不要带 C:\\... 这种绝对路径）',
-          'Path relative to your vault, e.g. cards/favorites.canvas (no absolute paths like C:\\...)'
+          '填相对 vault 的路径，例如：卡片/我的收藏.canvas（不要带 C:\\... 这种绝对路径）。开启下方「按平台分收件箱」后，这里同时作为总目录白板与默认目录基准。',
+          'Path relative to your vault, e.g. cards/favorites.canvas. Also serves as the main index board when per-platform inboxes are enabled.'
         )
       )
       .addText((t) =>
@@ -3493,6 +3562,48 @@ class VccSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           })
       );
+
+    new Setting(containerEl)
+      .setName(T('按平台分收件箱白板写入', 'Separate inbox board per platform'))
+      .setDesc(
+        T(
+          '开启后，抖音 / B站 / 小红书 / 推特分别写入各自独立的收件箱白板（不存在会自动创建）；AI 话题整理仍会汇总全部平台收件箱，统一拆进同一套主题分类白板。',
+          'Routes Douyin / Bilibili / Xiaohongshu / Twitter into their own inbox boards (auto-created). AI organizing merges all platform inboxes into unified topic boards.'
+        )
+      )
+      .addToggle((t) =>
+        t.setValue(!!this.plugin.settings.splitInboxByPlatform).onChange(async (v) => {
+          this.plugin.settings.splitInboxByPlatform = v;
+          await this.plugin.saveSettings();
+          this.display();
+        })
+      );
+
+    if (this.plugin.settings.splitInboxByPlatform) {
+      if (!this.plugin.settings.platformCanvases || typeof this.plugin.settings.platformCanvases !== 'object') {
+        this.plugin.settings.platformCanvases = Object.assign({}, DEFAULT_PLATFORM_CANVASES);
+      }
+      for (const plat of PLATFORM_KEYS) {
+        const label = PLATFORM_LABEL[plat] || plat;
+        const defName = DEFAULT_PLATFORM_CANVASES[plat];
+        new Setting(containerEl)
+          .setName(T(`${label}收件箱白板`, `${label} inbox board`))
+          .setDesc(T(`留空则默认使用「${defName}」（若默认白板在子目录内则放同目录），可填写自定义相对路径覆盖。`, `Leave empty for default "${defName}", or enter a custom vault-relative path.`))
+          .addText((t) =>
+            t
+              .setPlaceholder(defName)
+              .setValue(this.plugin.settings.platformCanvases[plat] || '')
+              .onChange(async (v) => {
+                const basePath =
+                  this.plugin.app && this.plugin.app.vault && this.plugin.app.vault.adapter
+                    ? this.plugin.app.vault.adapter.basePath
+                    : '';
+                this.plugin.settings.platformCanvases[plat] = toVaultPath(v, basePath);
+                await this.plugin.saveSettings();
+              })
+          );
+      }
+    }
 
     new Setting(containerEl)
       .setName(T('Skill 输出文件', 'Skill output file'))
@@ -4334,13 +4445,14 @@ module.exports = class VideoCardCollector extends Plugin {
     const container = view.contentEl || view.containerEl;
     const filePath = normalizePath((view.file && view.file.path) || '');
 
-    const { mainPath, boards } = listNavBoards(this.app, this.settings);
+    const { mainPath, inboxes, boards } = listNavBoards(this.app, this.settings);
     const nodes = readLiveCanvasNodes(view);
     const units = sortUnitsReadingOrder(collectUnits(nodes));
 
     const isMain = !!mainPath && filePath === mainPath;
+    const isInbox = inboxes.some((x) => x.path === filePath);
     const boardIdx = boards.findIndex((b) => b.path === filePath);
-    const isFavBoard = isMain || boardIdx >= 0 || units.length > 0;
+    const isFavBoard = isMain || isInbox || boardIdx >= 0 || units.length > 0;
 
     container.querySelectorAll('.sfb-nav-bar').forEach((el) => el.remove());
     if (!isFavBoard || this.settings.showCanvasNavBar === false) return;
@@ -4391,12 +4503,26 @@ module.exports = class VideoCardCollector extends Plugin {
 
       const sel = document.createElement('select');
       sel.className = 'sfb-nav-select';
-      sel.title = '下拉切换分类白板';
-      if (isMain || boardIdx < 0) {
+      sel.title = '下拉切换收件箱或分类白板';
+      if (isMain || isInbox || boardIdx < 0) {
+        const curInbox = inboxes.find((x) => x.path === filePath);
         const o0 = document.createElement('option');
         o0.value = '';
-        o0.textContent = isMain ? `主白板 · ${boards.length} 个分类` : `选择分类 (${boards.length})`;
+        o0.textContent = curInbox
+          ? `${curInbox.label} · ${boards.length} 个主题`
+          : isMain
+            ? `主白板 · ${boards.length} 个主题`
+            : `选择白板 (${boards.length})`;
         sel.appendChild(o0);
+      }
+      if (inboxes.length > 1) {
+        for (const ib of inboxes) {
+          if (ib.path === filePath) continue;
+          const oi = document.createElement('option');
+          oi.value = ib.path;
+          oi.textContent = `📥 ${ib.label}`;
+          sel.appendChild(oi);
+        }
       }
       boards.forEach((b, i) => {
         const o = document.createElement('option');
@@ -4657,9 +4783,19 @@ module.exports = class VideoCardCollector extends Plugin {
     if (typeof this.settings.autoCardHeight !== 'boolean') this.settings.autoCardHeight = true;
     if (typeof this.settings.showCanvasNavBar !== 'boolean') this.settings.showCanvasNavBar = true;
     if (typeof this.settings.navBarCollapsed !== 'boolean') this.settings.navBarCollapsed = false;
-
     // 白板路径容错：填成绝对路径时自动剥成 vault 相对路径
     const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
+    if (typeof this.settings.splitInboxByPlatform !== 'boolean') this.settings.splitInboxByPlatform = false;
+    const rawPlatMap =
+      this.settings.platformCanvases && typeof this.settings.platformCanvases === 'object'
+        ? this.settings.platformCanvases
+        : {};
+    const cleanPlatMap = {};
+    for (const k of PLATFORM_KEYS) {
+      cleanPlatMap[k] = rawPlatMap[k] !== undefined ? toVaultPath(rawPlatMap[k], basePath) : DEFAULT_PLATFORM_CANVASES[k];
+    }
+    this.settings.platformCanvases = cleanPlatMap;
+
     let migrated = false;
     const cleaned = toVaultPath(this.settings.targetCanvas, basePath);
     if (cleaned !== this.settings.targetCanvas) {
@@ -4710,12 +4846,9 @@ module.exports = class VideoCardCollector extends Plugin {
   }
 
   async fitAllBoardsCardHeight() {
-    const targets = [];
-    if (this.settings.targetCanvas && this.app.vault.getAbstractFileByPath(this.settings.targetCanvas)) {
-      targets.push(this.settings.targetCanvas);
-    }
+    const targets = listInboxCanvases(this.app, this.settings);
     const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
-    const folder = splitFolderOf(this.settings, this.settings.targetCanvas || '', basePath);
+    const folder = splitFolderOf(this.settings, this.settings.targetCanvas || targets[0] || '', basePath);
     if (folder) {
       for (const name of listCategoryCanvases(this.app, folder)) {
         const p = normalizePath(`${folder}/${name}.canvas`);
@@ -5148,9 +5281,215 @@ module.exports = class VideoCardCollector extends Plugin {
     };
   }
 
+  /* 全平台收件箱统一 AI 话题整理：把各平台收件箱（B站/小红书/抖音/推特）里的待分类卡片合并成一次全平台话题归类，统一拆进同一套主题白板 */
+  async aiSplitMultiInbox(inboxPaths) {
+    const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
+    const mainCanvas = toVaultPath(this.settings.targetCanvas, basePath) || inboxPaths[0];
+    const folder = splitFolderOf(this.settings, mainCanvas, basePath);
+    const existingCanvases = listCategoryCanvases(this.app, folder);
+    const configuredCats = parseCategoryList(this.settings.aiCategories);
+    const conceptCats = uniqCategoryList(extractConceptCategories(this.conceptText));
+
+    const perInbox = [];
+    const allUnits = [];
+    const assignByCanvas = new Map();
+    const todo = [];
+    const groupCats = [];
+
+    for (const p of inboxPaths) {
+      const file = this.app.vault.getAbstractFileByPath(p);
+      if (!file) continue;
+      let data;
+      try {
+        data = await readCanvas(this.app, p);
+      } catch (e) {
+        continue;
+      }
+      const units = collectUnits(data.nodes);
+      if (!units.length) continue;
+
+      const labeledGroups = data.nodes.filter((n) => n.type === 'group' && cleanCategoryName(n.label));
+      const cmap = new Map();
+      assignByCanvas.set(p, cmap);
+      perInbox.push({ path: p, file, data, units });
+
+      for (const u of units) {
+        allUnits.push(u);
+        const t = u.nodes[u.nodes.length - 1];
+        const name = cleanCategoryName(groupLabelOf(t, labeledGroups));
+        if (name) {
+          cmap.set(t.id, name);
+          if (name !== AI_OTHER && groupCats.indexOf(name) < 0) groupCats.push(name);
+        } else {
+          todo.push({ canvasPath: p, unit: u, textId: t.id });
+        }
+      }
+    }
+
+    if (!allUnits.length) {
+      return { ok: true, message: '各平台收件箱白板上都没有找到可分类的卡片' };
+    }
+
+    const existingAll = uniqCategoryList([].concat(configuredCats, existingCanvases, groupCats, conceptCats));
+    let failedAi = 0;
+
+    if (todo.length) {
+      const provider = normalizeAiProvider(this.settings.aiProvider);
+      const endpoint = resolveAiEndpoint(provider, this.settings.aiBaseUrl);
+      if (
+        !this.aiCallOverride &&
+        !String(this.settings.aiApiKey || '').trim() &&
+        !(provider === 'openai' && isLocalEndpoint(endpoint))
+      ) {
+        return { ok: false, message: '还没填 API Key，先到设置的「AI 整理」里填上' };
+      }
+
+      const notice = new Notice(`AI 整理：正在为全平台 ${todo.length} 张卡片统一归类…`, 0);
+      let r;
+      try {
+        r = await aiClassify(
+          this.settings,
+          todo.map((x) => x.unit),
+          this.aiCallOverride,
+          (done, total) => {
+            try {
+              notice.setMessage(`AI 整理：全平台已分类 ${done}/${total}`);
+            } catch (e) {
+              /* ignore */
+            }
+          },
+          { existing: existingAll, allowNew: this.settings.aiAllowNewCategories !== false }
+        );
+      } finally {
+        try {
+          notice.hide();
+        } catch (e) {
+          /* ignore */
+        }
+      }
+
+      const failedSet = new Set(r.failedIndices || []);
+      todo.forEach((item, i) => {
+        if (failedSet.has(i)) return;
+        const cmap = assignByCanvas.get(item.canvasPath);
+        if (cmap) cmap.set(item.textId, r.assign[i]);
+      });
+      failedAi = r.failed;
+    }
+
+    const combinedAssign = new Map();
+    for (const cmap of assignByCanvas.values()) {
+      for (const [k, v] of cmap.entries()) combinedAssign.set(k, v);
+    }
+    if (!combinedAssign.size) {
+      return {
+        ok: false,
+        message: failedAi
+          ? `AI 分类全部失败（${failedAi} 张未拿到有效分类结果），卡片仍留在各自收件箱，请检查模型或重试`
+          : '没有可搬运的卡片',
+      };
+    }
+
+    const moving = new Notice(`AI 整理：正在把全平台卡片搬进「${folder}」…`, 0);
+    let totalCards = 0;
+    let totalCovers = 0;
+    let totalDupes = 0;
+    const failedCats = new Set();
+    const succeededCats = [];
+    let verifiedAll = true;
+
+    try {
+      for (const box of perInbox) {
+        const cmap = assignByCanvas.get(box.path);
+        if (!cmap || !cmap.size) continue;
+        try {
+          await this.app.vault.adapter.write(`${box.path}.ai-backup.json`, await this.app.vault.read(box.file));
+        } catch (e) {
+          /* ignore */
+        }
+        const job = (this.writeChain || Promise.resolve()).then(() =>
+          splitToCanvases(this.app, box.path, this.settings, {
+            assign: cmap,
+            folder,
+            moveCovers: this.settings.aiMoveCovers !== false,
+          })
+        );
+        this.writeChain = job.catch(() => {});
+        const res = await job;
+        totalCards += res.cards;
+        totalCovers += res.covers;
+        totalDupes += res.dupes;
+        if (res.verified === false) verifiedAll = false;
+        for (const fn of res.failed || []) failedCats.add(fn);
+        for (const name of cmap.values()) {
+          if (name && name !== AI_OTHER && (res.failed || []).indexOf(name) < 0 && succeededCats.indexOf(name) < 0) {
+            succeededCats.push(name);
+          }
+        }
+      }
+    } finally {
+      try {
+        moving.hide();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+
+    let mdSync = { moved: 0, updated: 0 };
+    if (this.settings.mdArchiveEnabled) {
+      const idCatMap = buildIdCategoryMapFromUnits(allUnits, combinedAssign);
+      mdSync = await syncMarkdownCategories(this.app, this.settings, idCatMap);
+    }
+
+    const mergedGroups = uniqCategoryList([].concat(existingAll, succeededCats));
+    const fresh = succeededCats.filter((n) => existingAll.indexOf(n) < 0);
+    const addedToConfigured = uniqCategoryList([].concat(configuredCats, succeededCats));
+    this.settings.aiGroups = mergedGroups;
+    if (addedToConfigured.length && addedToConfigured.join(', ') !== configuredCats.join(', ')) {
+      this.settings.aiCategories = addedToConfigured.join(', ');
+    }
+    await this.saveSettings();
+
+    await this.aiLog(
+      `全平台分类白板 完成 inboxes=${perInbox.length} cards=${totalCards} covers=${totalCovers} mdMoved=${mdSync.moved} dupes=${totalDupes} verified=${verifiedAll} aiFailed=${failedAi} 新分类=${fresh.join('、') || '无'} 目录=${folder}`
+    );
+
+    const ver = `[v${(this.manifest && this.manifest.version) || '?'}] `;
+    const failArr = Array.from(failedCats);
+    return {
+      ok: failArr.length === 0 && failedAi === 0 && verifiedAll,
+      message:
+        ver +
+        `已汇总 ${perInbox.length} 个平台收件箱，把 ${totalCards} 张卡片统一归进「${folder}」` +
+        (fresh.length ? `，新建主题：${fresh.join('、')}（已加入分类组）` : '') +
+        (totalCovers ? `，移动了 ${totalCovers} 张封面` : '') +
+        (mdSync.moved ? `，同步归档了 ${mdSync.moved} 篇 Markdown 到主题文件夹` : '') +
+        (totalDupes ? `；${totalDupes} 张重复已跳过` : '') +
+        (failArr.length ? `；「${failArr.join('、')}」写入失败` : '') +
+        (failedAi ? `；${failedAi} 张未拿到分类结果，留在原收件箱` : ''),
+    };
+  }
+
   async aiOrganize(canvasPath) {
     if (this.aiBusy) return { ok: false, message: 'AI 整理正在进行中，等它结束' };
     const wantCanvas = this.settings.writeToCanvas !== false;
+
+    /* 分平台收件箱模式且未指定单块白板时：自动汇总全平台收件箱做统一话题总结与拆分 */
+    if (!canvasPath && wantCanvas && this.settings.splitInboxByPlatform && this.settings.aiSplit !== false) {
+      const inboxes = listInboxCanvases(this.app, this.settings);
+      if (inboxes.length) {
+        this.aiBusy = true;
+        try {
+          return await this.aiSplitMultiInbox(inboxes);
+        } catch (e) {
+          await this.aiLog(`失败 ${(e && e.message) || e}`);
+          return { ok: false, message: `AI 整理失败：${(e && e.message) || e}` };
+        } finally {
+          this.aiBusy = false;
+        }
+      }
+    }
+
     const path = canvasPath || this.settings.targetCanvas;
     const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
 
@@ -5370,7 +5709,8 @@ module.exports = class VideoCardCollector extends Plugin {
     }
 
     const hasOutput =
-      (this.settings.writeToCanvas !== false && !!this.settings.targetCanvas) || !!this.settings.mdArchiveEnabled;
+      (this.settings.writeToCanvas !== false && (!!this.settings.targetCanvas || !!this.settings.splitInboxByPlatform)) ||
+      !!this.settings.mdArchiveEnabled;
     if (this.settings.autoWrite && hasOutput && this.queue.size) {
       this.scheduleWrite();
     }
@@ -5419,6 +5759,26 @@ module.exports = class VideoCardCollector extends Plugin {
     const wantCanvas = this.settings.writeToCanvas !== false;
 
     if (wantCanvas) {
+      if (this.settings.splitInboxByPlatform && this.settings.aiSplit !== false) {
+        const inboxes = listInboxCanvases(this.app, this.settings);
+        if (!inboxes.length) return null;
+        let totalUnits = 0;
+        for (const p of inboxes) {
+          try {
+            const d = await readCanvas(this.app, p);
+            totalUnits += collectUnits(d.nodes).length;
+          } catch (e) {
+            /* ignore */
+          }
+        }
+        if (totalUnits < threshold) return null;
+        const res = await this.aiOrganize();
+        if (!res || !res.ok) this.lastAutoAiFailAt = Date.now();
+        else this.lastAutoAiFailAt = 0;
+        if (res && res.message) new Notice(`自动 AI 整理：${res.message}`, 10000);
+        return res;
+      }
+
       const path = canvasPath || this.settings.targetCanvas;
       if (!path || !this.app.vault.getAbstractFileByPath(path)) return null;
       let data;
@@ -5498,8 +5858,10 @@ module.exports = class VideoCardCollector extends Plugin {
       return 0;
     }
 
+    const splitByPlat = !!this.settings.splitInboxByPlatform;
+    const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
     const canvasPath = this.settings.targetCanvas;
-    if (wantCanvas) {
+    if (wantCanvas && !splitByPlat) {
       if (!canvasPath) {
         if (opts && opts.force) new Notice('还没设置默认白板，请到设置里填一个，或在收集面板里选');
         return 0;
@@ -5544,13 +5906,29 @@ module.exports = class VideoCardCollector extends Plugin {
 
     if (wantCanvas) {
       try {
-        const existing = await readCanvas(this.app, canvasPath);
-        if (autoClassify) {
-          const built = buildClassifiedNodes(existing.nodes, done, this.settings, rules);
-          await replaceCanvas(this.app, canvasPath, { nodes: built.nodes, edges: existing.edges });
+        if (splitByPlat) {
+          const buckets = new Map();
+          for (const card of done) {
+            const p = resolvePlatformCanvasPath(this.settings, card.platform, basePath);
+            if (!p) continue;
+            if (!buckets.has(p)) buckets.set(p, []);
+            buckets.get(p).push(card);
+          }
+          for (const [p, groupCards] of buckets.entries()) {
+            await ensureCanvasFile(this.app, p);
+            const existing = await readCanvas(this.app, p);
+            const nodes = buildNodes(existing.nodes, groupCards, this.settings, topic);
+            await appendNodes(this.app, p, nodes);
+          }
         } else {
-          const nodes = buildNodes(existing.nodes, done, this.settings, topic);
-          await appendNodes(this.app, canvasPath, nodes);
+          const existing = await readCanvas(this.app, canvasPath);
+          if (autoClassify) {
+            const built = buildClassifiedNodes(existing.nodes, done, this.settings, rules);
+            await replaceCanvas(this.app, canvasPath, { nodes: built.nodes, edges: existing.edges });
+          } else {
+            const nodes = buildNodes(existing.nodes, done, this.settings, topic);
+            await appendNodes(this.app, canvasPath, nodes);
+          }
         }
       } catch (e) {
         new Notice(

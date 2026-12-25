@@ -182,6 +182,8 @@ const DEFAULT_SETTINGS = {
   /* 白板底部二合一左右切换悬浮条（分类白板切换 + 白板内卡片逐张聚焦） */
   showCanvasNavBar: true,
   navBarCollapsed: false,
+  /* 切换卡片时以 X/Twitter 推文样式悬浮预览卡片 */
+  showCardSpotlight: true,
   batchLimit: 30,
   autoWrite: false,
   dedupe: true,
@@ -2231,6 +2233,101 @@ function listNavBoards(app, settings) {
   return { mainPath, folder, inboxes, boards };
 }
 
+/** 把画布中的一条收藏卡片单元（封面图 + 文本）解析为悬浮推文卡片所需的展示结构 */
+function parseCardPreview(unit) {
+  const nodes = (unit && unit.nodes) || [];
+  const imgNode = nodes.find((n) => n && n.type === 'file' && n.file);
+  const textNode = nodes[nodes.length - 1] || {};
+  const raw = String(textNode.text || '').replace(/\r\n?/g, '\n');
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+
+  let title = '';
+  let authorLine = '';
+  let date = '';
+  let duration = '';
+  let url = '';
+  let searchUrl = '';
+  const tags = [];
+
+  for (const line of lines) {
+    const linkM = line.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+    if (linkM) {
+      if (/搜索/.test(linkM[1])) searchUrl = linkM[2];
+      else if (!url) url = linkM[2];
+      continue;
+    }
+    if (/^收录\s+/.test(line)) {
+      date = line.replace(/^收录\s+/, '').trim();
+      continue;
+    }
+    if (/^#/.test(line)) {
+      const ms = line.match(/#[^\s#]+/g) || [];
+      for (const t of ms) {
+        const clean = t.slice(1).trim();
+        if (clean && clean !== '未分类' && tags.indexOf(clean) < 0) tags.push(clean);
+      }
+      continue;
+    }
+    if (!title && /^\*\*/.test(line)) {
+      title = line.replace(/^\*\*|\*\*$/g, '').trim();
+      continue;
+    }
+    if (!authorLine && / · (推特|B站|抖音|小红书|视频)/.test(line)) {
+      authorLine = line;
+      continue;
+    }
+    if (!title) title = line.replace(/^\*\*|\*\*$/g, '').trim();
+  }
+
+  let platform = 'other';
+  if (/x\.com|twitter\.com/i.test(url) || / · 推特/.test(authorLine)) platform = 'twitter';
+  else if (/bilibili\.com/i.test(url) || / · B站/.test(authorLine)) platform = 'bilibili';
+  else if (/xiaohongshu\.com/i.test(url) || / · 小红书/.test(authorLine)) platform = 'xhs';
+  else if (/douyin\.com/i.test(url) || / · 抖音/.test(authorLine)) platform = 'douyin';
+
+  let authorName = '';
+  let handle = '';
+  if (authorLine) {
+    const segs = authorLine.split(' · ').map((s) => s.trim()).filter(Boolean);
+    const platIdx = segs.findIndex((s) => /^(推特|B站|抖音|小红书|视频)$/.test(s));
+    const whoRaw = platIdx > 0 ? segs.slice(0, platIdx).join(' · ') : (platIdx === -1 ? segs[0] || '' : '');
+    if (platIdx >= 0 && segs[platIdx + 1] && /^\d+:\d+/.test(segs[platIdx + 1])) {
+      duration = segs[platIdx + 1];
+    }
+    if (platform === 'twitter') {
+      const hm = whoRaw.match(/\s*\(?(@[A-Za-z0-9_]{1,20})\)?\s*$/);
+      if (hm) {
+        handle = hm[1];
+        authorName = whoRaw.slice(0, hm.index).trim();
+      } else {
+        authorName = whoRaw.trim();
+      }
+    } else {
+      authorName = whoRaw.trim();
+    }
+  }
+
+  if (platform === 'twitter' && !handle && url) {
+    const um = url.match(/\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,20})\/status\//i);
+    if (um && um[1] && um[1].toLowerCase() !== 'i') handle = '@' + um[1];
+  }
+  if (!authorName && handle) authorName = handle.slice(1);
+
+  return {
+    platform,
+    platformLabel: PLATFORM_LABEL[platform] || '收藏',
+    title: title || '（无标题）',
+    authorName: authorName || (PLATFORM_LABEL[platform] || '未知作者'),
+    handle,
+    date,
+    duration,
+    tags,
+    url,
+    searchUrl,
+    coverPath: imgNode ? String(imgNode.file || '') : '',
+  };
+}
+
 function readLiveCanvasNodes(view) {
   const canvas = view && view.canvas;
   if (!canvas) return [];
@@ -3716,6 +3813,23 @@ class VccSettingTab extends PluginSettingTab {
         })
       );
 
+    new Setting(containerEl)
+      .setName(T('切换卡片时悬浮推文样式预览', 'Show Twitter-style floating preview when stepping cards'))
+      .setDesc(
+        T(
+          '默认开启：用左右切换条逐张浏览卡片时，在画布上方悬浮渲染 X / 推文风格的精美阅读卡片（含作者、@handle、正文高亮标签与高清本地图），按 Esc 或点右上角关闭。',
+          'On by default: renders a floating Twitter/X-style preview card when stepping through cards with the bottom bar. Press Esc to dismiss.'
+        )
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showCardSpotlight !== false).onChange(async (v) => {
+          this.plugin.settings.showCardSpotlight = v;
+          await this.plugin.saveSettings();
+          if (!v) this.plugin.removeAllCardSpotlights();
+          this.plugin.refreshAllCanvasNavBars();
+        })
+      );
+
     new Setting(containerEl).setName(T('每行卡片数', 'Cards per row')).addSlider((s) =>
       s
         .setLimits(1, 10, 1)
@@ -4264,7 +4378,15 @@ module.exports = class VideoCardCollector extends Plugin {
     }
     if (typeof this.registerDomEvent === 'function' && typeof document !== 'undefined') {
       this.registerDomEvent(document, 'keydown', (ev) => {
-        if (!ev || !ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+        if (!ev) return;
+        if (ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          const leafEsc = this.getActiveCanvasLeaf();
+          if (leafEsc && this.hideCardSpotlight(leafEsc)) {
+            ev.preventDefault();
+          }
+          return;
+        }
+        if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
         const activeEl = document.activeElement;
         if (
           activeEl &&
@@ -4320,6 +4442,7 @@ module.exports = class VideoCardCollector extends Plugin {
     if (this.bridge) this.bridge.stop();
     if (this.writeTimer) clearTimeout(this.writeTimer);
     this.removeAllCanvasNavBars();
+    this.removeAllCardSpotlights();
   }
 
   getActiveCanvasLeaf() {
@@ -4350,6 +4473,212 @@ module.exports = class VideoCardCollector extends Plugin {
     }
   }
 
+  removeAllCardSpotlights() {
+    try {
+      const leaves = (this.app && this.app.workspace && this.app.workspace.getLeavesOfType('canvas')) || [];
+      for (const leaf of leaves) this.hideCardSpotlight(leaf);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  hideCardSpotlight(leaf) {
+    try {
+      const root = leaf && leaf.view && (leaf.view.contentEl || leaf.view.containerEl);
+      if (!root) return false;
+      const els = root.querySelectorAll('.sfb-spotlight');
+      if (!els.length) return false;
+      els.forEach((el) => el.remove());
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  renderCardSpotlight(leaf, unit, idx, total) {
+    if (typeof document === 'undefined') return;
+    if (this.settings && this.settings.showCardSpotlight === false) {
+      this.hideCardSpotlight(leaf);
+      return;
+    }
+    const view = leaf && leaf.view;
+    const container = view && (view.contentEl || view.containerEl);
+    if (!container || !unit) return;
+
+    container.querySelectorAll('.sfb-spotlight').forEach((el) => el.remove());
+
+    const info = parseCardPreview(unit);
+    const wrap = document.createElement('div');
+    wrap.className = `sfb-spotlight is-${info.platform}`;
+    const stopEvt = (ev) => ev.stopPropagation();
+    wrap.addEventListener('pointerdown', stopEvt);
+    wrap.addEventListener('mousedown', stopEvt);
+    wrap.addEventListener('wheel', stopEvt, { passive: true });
+
+    /* 1) 推文顶部栏：头像 + 作者名/@handle + 平台徽标 + 序号 + 关闭 */
+    const header = document.createElement('div');
+    header.className = 'sfb-tw-head';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'sfb-tw-avatar';
+    const firstCh = Array.from(info.authorName.replace(/^[^\p{L}\p{N}]+/u, '') || info.authorName)[0] || '★';
+    avatar.textContent = firstCh.toUpperCase();
+    header.appendChild(avatar);
+
+    const meta = document.createElement('div');
+    meta.className = 'sfb-tw-author';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'sfb-tw-name';
+    nameEl.textContent = info.authorName;
+    meta.appendChild(nameEl);
+
+    const subEl = document.createElement('div');
+    subEl.className = 'sfb-tw-handle';
+    const subParts = [];
+    if (info.handle) subParts.push(info.handle);
+    else subParts.push(info.platformLabel);
+    if (info.date) subParts.push(info.date);
+    if (info.duration) subParts.push(info.duration);
+    subEl.textContent = subParts.join(' · ');
+    meta.appendChild(subEl);
+    header.appendChild(meta);
+
+    const rightBox = document.createElement('div');
+    rightBox.className = 'sfb-tw-right';
+
+    const badge = document.createElement('span');
+    badge.className = 'sfb-tw-badge';
+    badge.textContent =
+      info.platform === 'twitter'
+        ? '𝕏'
+        : info.platform === 'bilibili'
+          ? 'B站'
+          : info.platform === 'xhs'
+            ? '小红书'
+            : info.platform === 'douyin'
+              ? '抖音'
+              : '收藏';
+    rightBox.appendChild(badge);
+
+    const posEl = document.createElement('span');
+    posEl.className = 'sfb-tw-pos';
+    posEl.textContent = `${idx + 1}/${total}`;
+    rightBox.appendChild(posEl);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'sfb-tw-close';
+    closeBtn.textContent = '✕';
+    closeBtn.title = '关闭推文悬浮预览 (Esc)';
+    closeBtn.addEventListener('click', () => this.hideCardSpotlight(leaf));
+    rightBox.appendChild(closeBtn);
+
+    header.appendChild(rightBox);
+    wrap.appendChild(header);
+
+    /* 2) 正文（高亮 #话题标签 与 链接文本） */
+    const body = document.createElement('div');
+    body.className = 'sfb-tw-body';
+    const tokens = info.title.split(/(#[^\s#]+|https?:\/\/\S+)/g);
+    for (const tk of tokens) {
+      if (!tk) continue;
+      if (/^#[^\s#]+$/.test(tk)) {
+        const sp = document.createElement('span');
+        sp.className = 'sfb-tw-tag-inline';
+        sp.textContent = tk;
+        body.appendChild(sp);
+      } else if (/^https?:\/\/\S+$/.test(tk)) {
+        const a = document.createElement('a');
+        a.className = 'sfb-tw-link-inline';
+        a.href = tk;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = tk;
+        body.appendChild(a);
+      } else {
+        body.appendChild(document.createTextNode(tk));
+      }
+    }
+    wrap.appendChild(body);
+
+    /* 2b) 附加标签胶囊 */
+    if (info.tags.length) {
+      const tagRow = document.createElement('div');
+      tagRow.className = 'sfb-tw-tags';
+      for (const t of info.tags) {
+        const chip = document.createElement('span');
+        chip.className = 'sfb-tw-tag-chip';
+        chip.textContent = `#${t}`;
+        tagRow.appendChild(chip);
+      }
+      wrap.appendChild(tagRow);
+    }
+
+    /* 3) 本地高清媒体图（使用 vault resourcePath，零外网请求） */
+    if (info.coverPath && this.app && this.app.vault && this.app.vault.adapter && typeof this.app.vault.adapter.getResourcePath === 'function') {
+      try {
+        const imgSrc = this.app.vault.adapter.getResourcePath(info.coverPath);
+        if (imgSrc) {
+          const mediaBox = document.createElement('div');
+          mediaBox.className = 'sfb-tw-media';
+          const img = document.createElement('img');
+          img.src = imgSrc;
+          img.alt = info.title.slice(0, 60);
+          img.loading = 'eager';
+          img.addEventListener('click', () => {
+            if (info.url) window.open(info.url, '_blank');
+          });
+          mediaBox.appendChild(img);
+          wrap.appendChild(mediaBox);
+        }
+      } catch (e) {
+        /* 图片加载异常不影响正文预览 */
+      }
+    }
+
+    /* 4) 底部操作条：上一条 / 原帖直达 / 下一条 */
+    const footer = document.createElement('div');
+    footer.className = 'sfb-tw-foot';
+
+    const navBtns = document.createElement('div');
+    navBtns.className = 'sfb-tw-foot-nav';
+    const prevBtn = document.createElement('button');
+    prevBtn.className = 'sfb-tw-action';
+    prevBtn.textContent = '◀ 上一条';
+    prevBtn.addEventListener('click', () => this.stepFocusedCard(-1, leaf));
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'sfb-tw-action';
+    nextBtn.textContent = '下一条 ▶';
+    nextBtn.addEventListener('click', () => this.stepFocusedCard(1, leaf));
+    navBtns.appendChild(prevBtn);
+    navBtns.appendChild(nextBtn);
+    footer.appendChild(navBtns);
+
+    const linksBox = document.createElement('div');
+    linksBox.className = 'sfb-tw-foot-links';
+    if (info.searchUrl) {
+      const sa = document.createElement('a');
+      sa.className = 'sfb-tw-action';
+      sa.href = info.searchUrl;
+      sa.target = '_blank';
+      sa.rel = 'noopener noreferrer';
+      sa.textContent = '🔍 搜索';
+      linksBox.appendChild(sa);
+    }
+    if (info.url) {
+      const oa = document.createElement('a');
+      oa.className = 'sfb-tw-action is-primary';
+      oa.href = info.url;
+      oa.target = '_blank';
+      oa.rel = 'noopener noreferrer';
+      oa.textContent = info.platform === 'twitter' ? '在 X 打开 ↗' : '打开原帖 ↗';
+      linksBox.appendChild(oa);
+    }
+    footer.appendChild(linksBox);
+    wrap.appendChild(footer);
+
+    container.appendChild(wrap);
+  }
+
   async openBoardInLeaf(leaf, targetPath) {
     const file = this.app.vault.getAbstractFileByPath(targetPath);
     if (!file) {
@@ -4358,6 +4687,7 @@ module.exports = class VideoCardCollector extends Plugin {
     }
     const targetLeaf = leaf || this.getActiveCanvasLeaf() || this.app.workspace.getLeaf(false);
     if (!targetLeaf || typeof targetLeaf.openFile !== 'function') return false;
+    this.hideCardSpotlight(targetLeaf);
     await targetLeaf.openFile(file);
     setTimeout(() => this.refreshAllCanvasNavBars(), 260);
     return true;
@@ -4409,6 +4739,7 @@ module.exports = class VideoCardCollector extends Plugin {
     } catch (e) {
       /* ignore */
     }
+    this.renderCardSpotlight(leaf, unit, safeIdx, units.length);
     this.mountCanvasNavBar(leaf);
     return true;
   }
@@ -4612,6 +4943,7 @@ module.exports = class VideoCardCollector extends Plugin {
       fitBtn.textContent = '⤢';
       fitBtn.title = '缩放以查看整块白板';
       fitBtn.addEventListener('click', () => {
+        this.hideCardSpotlight(leaf);
         try {
           if (view.canvas && typeof view.canvas.zoomToFit === 'function') view.canvas.zoomToFit();
         } catch (e) {
@@ -4619,6 +4951,24 @@ module.exports = class VideoCardCollector extends Plugin {
         }
       });
       grpCard.appendChild(fitBtn);
+
+      const spotOn = this.settings.showCardSpotlight !== false;
+      const spotBtn = document.createElement('button');
+      spotBtn.className = 'sfb-nav-btn' + (spotOn ? ' is-active' : '');
+      spotBtn.textContent = '𝕏';
+      spotBtn.title = spotOn ? '推文悬浮预览：已开启（点此关闭）' : '推文悬浮预览：已关闭（点此开启）';
+      spotBtn.addEventListener('click', async () => {
+        this.settings.showCardSpotlight = !spotOn;
+        await this.saveSettings();
+        if (!this.settings.showCardSpotlight) {
+          this.removeAllCardSpotlights();
+        } else {
+          const curIdx = filePath && this.cardNavIndex.has(filePath) ? this.cardNavIndex.get(filePath) : 0;
+          if (units[curIdx]) this.renderCardSpotlight(leaf, units[curIdx], curIdx, units.length);
+        }
+        this.refreshAllCanvasNavBars();
+      });
+      grpCard.appendChild(spotBtn);
 
       bar.appendChild(grpCard);
     }
@@ -4783,6 +5133,7 @@ module.exports = class VideoCardCollector extends Plugin {
     if (typeof this.settings.autoCardHeight !== 'boolean') this.settings.autoCardHeight = true;
     if (typeof this.settings.showCanvasNavBar !== 'boolean') this.settings.showCanvasNavBar = true;
     if (typeof this.settings.navBarCollapsed !== 'boolean') this.settings.navBarCollapsed = false;
+    if (typeof this.settings.showCardSpotlight !== 'boolean') this.settings.showCardSpotlight = true;
     // 白板路径容错：填成绝对路径时自动剥成 vault 相对路径
     const basePath = this.app && this.app.vault && this.app.vault.adapter && this.app.vault.adapter.basePath;
     if (typeof this.settings.splitInboxByPlatform !== 'boolean') this.settings.splitInboxByPlatform = false;

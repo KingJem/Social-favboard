@@ -109,7 +109,7 @@ function loadPluginModule() {
   };
   vm.createContext(sandbox);
   const expose = `
-  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, resolvePlatformCanvasPath, listInboxCanvases, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
+  ;module.exports.__t = { LocalBridge, buildNodes, buildCardText, estimateTextCardHeight, cardTextHeight, fitUnitsHeight, fitCanvasCardHeights, resolvePlatformCanvasPath, listInboxCanvases, stepIndex, sortUnitsReadingOrder, computeUnitBbox, listNavBoards, parseCardPreview, buildMarkdownNote, markdownNotePath, buildBasesFile, extractIdFromMarkdown, imageSize, uid, fmtDuration, safeName, toVaultPath, isJunkTitle, extractIdsFromCanvas, splitKeywords, matchRule, collectUnits, buildClassifiedNodes, organizeCanvas, cardTitleOf, isCardText, aiClassify, parseJsonLoose, resolveAiEndpoint, resolveModelsEndpoint, parseModelsResponse, ensureAiEndpoints, applyActiveAiEndpoint, fetchAiModels, testAiEndpoint, aiCall, splitFolderOf, moveCoverInto, extractConceptCategories, parseCategoryList, summarizeUnitForAi };
   `;
   vm.runInContext(src + expose, sandbox);
   return sandbox.module.exports;
@@ -3199,6 +3199,74 @@ function loadPluginModule() {
     ]);
     await pMulti.flushQueue({ force: true });
     check('分平台收件箱累计张数达到阈值时自动触发全平台 AI 整理', autoCalls > 0, autoCalls);
+  }
+
+  console.log('\n[52] 推文样式悬浮预览卡片解析（Twitter / B站 / 小红书）');
+  {
+    const tw = T.parseCardPreview({
+      nodes: [
+        { type: 'file', file: 'video-covers/AI工具开源/twitter-2134157034715054248.jpg' },
+        {
+          type: 'text',
+          text:
+            '**开源安全工具集更新 #Security #OSS**\n\n' +
+            '☣ KitPloit - Hacker Tools @KitPloit · 推特\n' +
+            '收录 2026-12-20\n' +
+            '#未分类\n' +
+            '#AI工具\n\n' +
+            '[▶ 打开原帖](https://x.com/KitPloit/status/2134157034715054248)',
+        },
+      ],
+    });
+    check('parseCardPreview 精确拆出推特作者名、@handle、封面、日期与非未分类标签',
+      tw.platform === 'twitter' &&
+      tw.authorName === '☣ KitPloit - Hacker Tools' &&
+      tw.handle === '@KitPloit' &&
+      tw.date === '2026-12-20' &&
+      tw.coverPath === 'video-covers/AI工具开源/twitter-2134157034715054248.jpg' &&
+      tw.tags.join(',') === 'AI工具' &&
+      tw.url === 'https://x.com/KitPloit/status/2134157034715054248',
+      tw);
+
+    const bili = T.parseCardPreview({
+      nodes: [
+        {
+          type: 'text',
+          text:
+            '**Winhance 系统设置工具**\n\n' +
+            '乐乐宝藏库 · B站 · 0:33\n' +
+            '收录 2026-12-24\n' +
+            '#未分类\n\n' +
+            '[▶ 打开原视频](https://www.bilibili.com/video/BV1q6m1zbEKY)',
+        },
+      ],
+    });
+    check('parseCardPreview 解析 B 站 UP 主、时长与链接',
+      bili.platform === 'bilibili' &&
+      bili.authorName === '乐乐宝藏库' &&
+      bili.duration === '0:33' &&
+      bili.url === 'https://www.bilibili.com/video/BV1q6m1zbEKY',
+      bili);
+
+    const xhs = T.parseCardPreview({
+      nodes: [
+        {
+          type: 'text',
+          text:
+            '**iOS 永久签开源了**\n\n' +
+            '就像风 · 小红书\n' +
+            '收录 2026-12-24\n\n' +
+            '[▶ 打开原帖](https://www.xiaohongshu.com/explore/6b27f70c000000002802082e?xsec_token=abc)\n' +
+            '[🔍 按标题搜索](https://www.xiaohongshu.com/search_result?keyword=iOS)',
+        },
+      ],
+    });
+    check('parseCardPreview 同时提取小红书原帖与搜索兜底链接',
+      xhs.platform === 'xhs' &&
+      xhs.authorName === '就像风' &&
+      /xsec_token=abc/.test(xhs.url) &&
+      /search_result/.test(xhs.searchUrl),
+      xhs);
   }
 
   console.log(`\n========== ${pass} passed, ${fail} failed ==========`);
